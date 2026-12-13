@@ -307,19 +307,67 @@ def _user_scoped_tables(conn: sqlite3.Connection) -> list[tuple[str, str]]:
 
 def delete_user_rows(conn: sqlite3.Connection, user_id: int) -> None:
     """删掉 users 行 + 该用户在 knowledge.db 的全部数据
-    （图谱 / 别名 / 掌握度事件 / 增补标记 / 及今后新增的任何带 user_id 的表）。
+    （图谱 / 别名 / 掌握度事件 / 增补标记 / 协作表 / 及今后新增的任何带 user_id 的表）。
 
     刻意不 commit：调用方把「删号 + 审计日志」放在同一事务里一次提交，与
     _set_status 等写操作保持同一约定。
 
     为什么必须逐表显式删：本连接来自 get_db()，**没有开 PRAGMA foreign_keys**，
-    ON DELETE CASCADE 不生效 —— 删 users/nodes 不会顺带清掉 doc_node_marks /
-    node_aliases / mastery_events，漏一行就是永久脏数据（还会与新号撞 nodes.id 全局主键）。
-    清单由 `_user_scoped_tables` 从 schema 派生，所以不依赖删除顺序、也不依赖「加表时记得同步」。
+    ON DELETE CASCADE / ON DELETE SET NULL 不生效 —— 删 users/nodes/libraries 不会顺带清掉
+    doc_node_marks / node_aliases / mastery_events 或其他协作者留在被删 owner 库上的
+    library_members / library_invites / node_locks，也不会置空 nodes.created_by / updated_by。
+    因此先清理被删用户所拥有知识库下的全部协作子表，再置空署名列，最后执行 schema 派生按
+    user_id 清理，确保无论外键开关与否都不留孤儿数据且不阻断删号。
 
-    老库缺表（node_aliases/mastery_events/doc_node_marks 建表晚于老库）天然无事：
-    schema 里没有它，派生清单里就没有它 —— 与 _count 的「缺表按 0 处理」同口径。
+    老库缺表（node_aliases/mastery_events/doc_node_marks/libraries 等）天然无事。
     """
+    existing_tables = {
+        r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()
+    }
+
+    # 1. 删 owner 时，同步清掉其所有知识库下的协作成员/邀请码/节点锁（含其他用户 user_id 的行）
+    if "libraries" in existing_tables:
+        owned_lib_ids = [
+            r[0]
+            for r in conn.execute(
+                "SELECT id FROM libraries WHERE user_id = ?", (user_id,)
+            ).fetchall()
+        ]
+        if owned_lib_ids:
+            for child_table in ("node_locks", "library_invites", "library_members"):
+                if child_table not in existing_tables:
+                    continue
+                for i in range(0, len(owned_lib_ids), 500):
+                    batch = owned_lib_ids[i : i + 500]
+                    marks = ",".join("?" * len(batch))
+                    conn.execute(
+                        f"DELETE FROM {child_table} WHERE library_id IN ({marks})",
+                        batch,
+                    )
+
+    # 2. 清理挂在该用户节点上的他人锁（兜底 library_id 为空的老节点）
+    if "node_locks" in existing_tables and "nodes" in existing_tables:
+        conn.execute(
+            "DELETE FROM node_locks WHERE node_id IN (SELECT id FROM nodes WHERE user_id = ?)",
+            (user_id,),
+        )
+
+    # 3. 置空署名/邀请人软引用列（对齐 schema 的 ON DELETE SET NULL，兼容外键关闭）
+    if "nodes" in existing_tables:
+        node_cols = {r[1] for r in conn.execute("PRAGMA table_info(nodes)").fetchall()}
+        if "created_by" in node_cols:
+            conn.execute("UPDATE nodes SET created_by = NULL WHERE created_by = ?", (user_id,))
+        if "updated_by" in node_cols:
+            conn.execute("UPDATE nodes SET updated_by = NULL WHERE updated_by = ?", (user_id,))
+    if "library_members" in existing_tables:
+        mem_cols = {r[1] for r in conn.execute("PRAGMA table_info(library_members)").fetchall()}
+        if "invited_by" in mem_cols:
+            conn.execute(
+                "UPDATE library_members SET invited_by = NULL WHERE invited_by = ?",
+                (user_id,),
+            )
+
+    # 4. Schema 派生按 user_id 清理所有分区表与 users 主行
     for table, key in _user_scoped_tables(conn):
         conn.execute(f"DELETE FROM {table} WHERE {key} = ?", (user_id,))
 

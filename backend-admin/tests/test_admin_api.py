@@ -451,6 +451,108 @@ def test_delete_user_auto_purges_libraries_and_library_members(client):
         conn.close()
 
 
+def test_delete_owner_and_collaborator_cleans_collab_tables_and_nullifies_attribution(client):
+    """collab-locks-lineage：删协作者清锁并置空署名；删 owner 同步清除该库下所有成员/邀请码/节点锁，不留孤儿。"""
+    headers = _auth(client)
+    conn = sqlite3.connect(settings.db_path)
+    try:
+        with conn:
+            conn.execute(
+                "INSERT INTO users (id, username, password_hash, role, status)"
+                " VALUES (3, 'carol', 'placeholder', 'user', 'active')"
+            )
+            conn.execute("ALTER TABLE nodes ADD COLUMN created_by INTEGER")
+            conn.execute("ALTER TABLE nodes ADD COLUMN updated_by INTEGER")
+            conn.execute("UPDATE nodes SET created_by = 2, updated_by = 2 WHERE id = 'n1'")
+            conn.execute("UPDATE nodes SET created_by = 1, updated_by = 1 WHERE id = 'n2'")
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS libraries (
+                    id TEXT PRIMARY KEY,
+                    user_id INTEGER NOT NULL,
+                    name TEXT NOT NULL,
+                    visibility TEXT NOT NULL DEFAULT 'private'
+                )
+            """)
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS library_members (
+                    library_id TEXT NOT NULL,
+                    user_id INTEGER NOT NULL,
+                    role TEXT NOT NULL,
+                    invited_by INTEGER,
+                    PRIMARY KEY (library_id, user_id)
+                )
+            """)
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS library_invites (
+                    code TEXT PRIMARY KEY,
+                    library_id TEXT NOT NULL,
+                    user_id INTEGER NOT NULL,
+                    role TEXT NOT NULL DEFAULT 'viewer',
+                    max_uses INTEGER NOT NULL DEFAULT 1,
+                    used_count INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL
+                )
+            """)
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS node_locks (
+                    node_id TEXT PRIMARY KEY,
+                    library_id TEXT NOT NULL,
+                    user_id INTEGER NOT NULL,
+                    holder_name TEXT NOT NULL DEFAULT '',
+                    acquired_at TEXT NOT NULL,
+                    expires_at TEXT NOT NULL,
+                    expires_at_ts REAL NOT NULL
+                )
+            """)
+            conn.execute(
+                "INSERT INTO libraries (id, user_id, name) VALUES ('lib_u1', 1, 'Alice库'), ('lib_u3', 3, 'Carol库')"
+            )
+            conn.execute(
+                "INSERT INTO library_members (library_id, user_id, role, invited_by) VALUES"
+                " ('lib_u1', 2, 'editor', 1), ('lib_u1', 3, 'editor', 1), ('lib_u3', 1, 'viewer', 3)"
+            )
+            conn.execute(
+                "INSERT INTO library_invites (code, library_id, user_id, role, created_at) VALUES"
+                " ('inv_a1', 'lib_u1', 1, 'editor', '2026-12-14T00:00:00Z'),"
+                " ('inv_c1', 'lib_u3', 3, 'viewer', '2026-12-14T00:00:00Z')"
+            )
+            conn.execute(
+                "INSERT INTO node_locks (node_id, library_id, user_id, holder_name, acquired_at, expires_at, expires_at_ts)"
+                " VALUES ('n1', 'lib_u1', 2, 'bob', '2026-12-14T00:00:00Z', '2099-01-01T00:00:00Z', 4070908800.0),"
+                " ('n2', 'lib_u1', 3, 'carol', '2026-12-14T00:00:00Z', '2099-01-01T00:00:00Z', 4070908800.0)"
+            )
+    finally:
+        conn.close()
+
+    # 1. 删除协作者 bob (uid=2)：清 bob 的成员与锁，Alice 的 n1 保留且署名置空
+    r_bob = client.delete("/api/v1/admin/users/2", headers=headers)
+    assert r_bob.status_code == 200, r_bob.text
+    conn = sqlite3.connect(settings.db_path)
+    try:
+        assert conn.execute("SELECT COUNT(*) FROM library_members WHERE user_id = 2").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM node_locks WHERE user_id = 2").fetchone()[0] == 0
+        n1_row = conn.execute("SELECT created_by, updated_by FROM nodes WHERE id = 'n1'").fetchone()
+        assert n1_row == (None, None)
+        # carol 在 lib_u1 上的成员与锁此时仍在
+        assert conn.execute("SELECT COUNT(*) FROM node_locks WHERE node_id = 'n2'").fetchone()[0] == 1
+    finally:
+        conn.close()
+
+    # 2. 删除库 owner Alice (uid=1)：同步清掉 lib_u1 下 carol 的孤儿成员/锁与邀请码，但保留 Carol 自己的库与邀请码
+    r_alice = client.delete("/api/v1/admin/users/1", headers=headers)
+    assert r_alice.status_code == 200, r_alice.text
+    conn = sqlite3.connect(settings.db_path)
+    try:
+        assert conn.execute("SELECT COUNT(*) FROM libraries WHERE id = 'lib_u1'").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM library_members WHERE library_id = 'lib_u1'").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM library_invites WHERE library_id = 'lib_u1'").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM node_locks WHERE library_id = 'lib_u1'").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM libraries WHERE id = 'lib_u3'").fetchone()[0] == 1
+        assert conn.execute("SELECT COUNT(*) FROM library_invites WHERE code = 'inv_c1'").fetchone()[0] == 1
+    finally:
+        conn.close()
+
+
 def test_delete_user_is_audited(client):
     headers = _auth(client)
     client.delete("/api/v1/admin/users/2", headers=headers)
