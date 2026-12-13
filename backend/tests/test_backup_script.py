@@ -141,7 +141,8 @@ _BASH_OK = _bash_works()
 
 @pytest.mark.skipif(not _BASH_OK, reason="本机 bash 不可用（Windows 沙箱 / 转发桩）")
 def test_shell_syntax_is_valid():
-    """`bash -n`：真正的语法检查。CI（ubuntu）上必跑；本地不可用时跳过而不是失败。"""
-    proc = subprocess.run(["bash", "-n", str(_SCRIPT)], capture_output=True, text=True,
-                          errors="replace")
-    assert proc.returncode == 0, f"bash -n 失败:\n{proc.stderr}"
+    """`bash -n`：真正的语法检查。CI（ubuntu）上必跑；经 stdin 传 LF 字节避免 WSL 路径转义问题。"""
+    proc = subprocess.run(["bash", "-n"], input=_SRC.encode("utf-8"), capture_output=True)
+    assert proc.returncode == 0, (
+        f"bash -n 失败:\n{proc.stderr.decode('utf-8', errors='replace')}"
+    )
