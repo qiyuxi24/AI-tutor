@@ -19,6 +19,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.myapplication.ui.theme.AppDimens
 import com.example.myapplication.ui.theme.AppShapes
@@ -57,7 +58,7 @@ fun AppBottomBar(
         horizontalArrangement = Arrangement.SpaceEvenly,
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        // tab 数量固定且很少（5 个），直接用 forEach 而不用 LazyRow：
+        // tab 数量固定且很少（6 个），直接用 forEach 而不用 LazyRow：
         // 官方 Compose 性能规范第 3 类明确写「1~10 项的小列表不要用 lazy 容器」，
         // 虚拟化带来的测量与预取开销反而更大。
         TabDestination.entries.forEach { tab ->
@@ -65,6 +66,7 @@ fun AppBottomBar(
                 tab = tab,
                 selected = tab == current,
                 onClick = { onSelect(tab) },
+                modifier = Modifier.weight(1f),
             )
         }
     }
@@ -75,13 +77,14 @@ private fun BottomBarItem(
     tab: TabDestination,
     selected: Boolean,
     onClick: () -> Unit,
+    modifier: Modifier = Modifier,
 ) {
     val colors = AppTheme.colors
     // 选中紫、未选中灰。两个色值都来自 Palette，页面里不写字面量色值。
     val tint = if (selected) colors.purple else colors.textHint
 
     Column(
-        modifier = Modifier
+        modifier = modifier
             // 命中区 ≥44dp（触屏可访问性下限）：图标 23 + 上下 padding 12 + 文字
             // 只裁剪点击涟漪的圆角，不做视觉描边
             .clip(AppShapes.small)
@@ -90,7 +93,7 @@ private fun BottomBarItem(
                 onClick = onClick,
                 role = Role.Tab,
             )
-            .padding(horizontal = 12.dp, vertical = 6.dp),
+            .padding(horizontal = 2.dp, vertical = 6.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center,
     ) {
@@ -106,6 +109,9 @@ private fun BottomBarItem(
             text = tab.label,
             style = MaterialTheme.typography.labelSmall,
             color = tint,
+            maxLines = 1,
+            softWrap = false,
+            overflow = TextOverflow.Ellipsis,
             modifier = Modifier.padding(top = 2.dp),
         )
     }

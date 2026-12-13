@@ -6,8 +6,10 @@ import com.example.myapplication.data.chat.ChatMessage
 import com.example.myapplication.data.chat.ChatRepository
 import com.example.myapplication.data.chat.ConversationListSnapshot
 import com.example.myapplication.data.chat.ConversationRepository
+import com.example.myapplication.data.library.LibraryRepository
 import com.example.myapplication.data.remote.ApiResult
 import com.example.myapplication.data.remote.dto.ChatEvent
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -33,9 +35,19 @@ class ChatViewModel(
     private val chatRepository: ChatRepository,
     private val conversationRepository: ConversationRepository,
     private val userName: String,
+    private val libraryRepository: LibraryRepository? = null,
+    private val scopeOverride: CoroutineScope? = null,
 ) : ViewModel() {
 
-    private val _uiState = MutableStateFlow(ChatUiState(userName = userName))
+    private val scope: CoroutineScope
+        get() = scopeOverride ?: viewModelScope
+
+    private val _uiState = MutableStateFlow(
+        ChatUiState(
+            userName = userName,
+            activeLibraryName = libraryRepository?.state?.value?.activeLibrary?.name.orEmpty(),
+        ),
+    )
     val uiState: StateFlow<ChatUiState> = _uiState.asStateFlow()
 
     /** 当前在途的流；用于"停止生成"与重发/切换前取消。 */
@@ -44,12 +56,44 @@ class ChatViewModel(
     /** 当前拉取对话详情的请求；快速切换时取消旧请求防旧结果覆写。 */
     private var loadConvJob: Job? = null
 
+    /** 当前拉取资料树或展开资料作用域的请求；切库时取消防跨库污染。 */
+    private var kbJob: Job? = null
+
     /** 跳转定位后的高亮倒计时；再次跳转时取消前一次。 */
     private var highlightJob: Job? = null
 
+    private var observedLibraryId: String? = libraryRepository?.currentLibraryId
+
     init {
-        viewModelScope.launch {
+        scope.launch {
             restoreOnStartup()
+        }
+        libraryRepository?.let { repo ->
+            scope.launch {
+                repo.state.collect { libState ->
+                    val nextLibId = libState.activeLibraryId
+                    val nextLibName = libState.activeLibrary?.name.orEmpty()
+                    val prevLibId = observedLibraryId
+                    val libraryChanged = prevLibId != null && prevLibId != nextLibId
+                    observedLibraryId = nextLibId
+
+                    if (libraryChanged) {
+                        kbJob?.cancel()
+                        kbJob = null
+                        _uiState.update {
+                            it.copy(
+                                activeLibraryName = nextLibName,
+                                kbContext = null,
+                                kbTree = emptyList(),
+                                isLoadingKbTree = false,
+                                kbError = null,
+                            )
+                        }
+                    } else {
+                        _uiState.update { it.copy(activeLibraryName = nextLibName) }
+                    }
+                }
+            }
         }
     }
 
@@ -107,7 +151,7 @@ class ChatViewModel(
     fun highlightMessage(messageId: String) {
         highlightJob?.cancel()
         _uiState.update { it.copy(highlightedMessageId = messageId) }
-        highlightJob = viewModelScope.launch {
+        highlightJob = scope.launch {
             delay(1600L)
             _uiState.update {
                 if (it.highlightedMessageId == messageId) it.copy(highlightedMessageId = null) else it
@@ -147,7 +191,7 @@ class ChatViewModel(
 
     /** 主动刷新服务端历史列表（抽屉展开/手动刷新/每轮完成后调用）。 */
     fun refreshConversations(showLoading: Boolean = true) {
-        viewModelScope.launch {
+        scope.launch {
             fetchConversationsInternal(selectInitialIfEmpty = false, showLoading = showLoading)
         }
     }
@@ -163,7 +207,7 @@ class ChatViewModel(
         highlightJob?.cancel()
         highlightJob = null
 
-        loadConvJob = viewModelScope.launch {
+        loadConvJob = scope.launch {
             loadConversationInternal(targetId)
         }
     }
@@ -190,7 +234,7 @@ class ChatViewModel(
             )
         }
 
-        viewModelScope.launch {
+        scope.launch {
             when (val res = conversationRepository.rename(convId, nextTitle)) {
                 is ApiResult.Success -> Unit
                 is ApiResult.Failure -> {
@@ -245,7 +289,7 @@ class ChatViewModel(
             }
         }
 
-        viewModelScope.launch {
+        scope.launch {
             when (val res = conversationRepository.delete(convId)) {
                 is ApiResult.Success -> Unit
                 is ApiResult.Failure -> {
@@ -260,14 +304,22 @@ class ChatViewModel(
 
     /** 加载知识库目录树，供用户选择对话的资料范围。 */
     fun loadKbTree() {
-        viewModelScope.launch {
+        kbJob?.cancel()
+        val reqLibId = libraryRepository?.currentLibraryId
+        kbJob = scope.launch {
             _uiState.update { it.copy(isLoadingKbTree = true, kbError = null) }
             when (val res = conversationRepository.fetchKbTree()) {
-                is ApiResult.Success -> _uiState.update {
-                    it.copy(kbTree = res.value, isLoadingKbTree = false, kbError = null)
+                is ApiResult.Success -> {
+                    if (reqLibId != libraryRepository?.currentLibraryId) return@launch
+                    _uiState.update {
+                        it.copy(kbTree = res.value, isLoadingKbTree = false, kbError = null)
+                    }
                 }
-                is ApiResult.Failure -> _uiState.update {
-                    it.copy(isLoadingKbTree = false, kbError = res.error.message)
+                is ApiResult.Failure -> {
+                    if (reqLibId != libraryRepository?.currentLibraryId) return@launch
+                    _uiState.update {
+                        it.copy(isLoadingKbTree = false, kbError = res.error.message)
+                    }
                 }
             }
         }
@@ -275,16 +327,20 @@ class ChatViewModel(
 
     /** 选定知识库文件或文件夹作为本对话上下文范围；空文件夹给出明确提示。 */
     fun selectKbNode(nodeId: Long, name: String, onSelected: () -> Unit = {}) {
-        viewModelScope.launch {
+        kbJob?.cancel()
+        val reqLibId = libraryRepository?.currentLibraryId
+        kbJob = scope.launch {
             _uiState.update { it.copy(isLoadingKbTree = true, kbError = null) }
             when (val res = conversationRepository.resolveKbContext(nodeId, name)) {
                 is ApiResult.Success -> {
+                    if (reqLibId != libraryRepository?.currentLibraryId) return@launch
                     _uiState.update {
                         it.copy(kbContext = res.value, isLoadingKbTree = false, kbError = null)
                     }
                     onSelected()
                 }
                 is ApiResult.Failure -> {
+                    if (reqLibId != libraryRepository?.currentLibraryId) return@launch
                     _uiState.update {
                         it.copy(isLoadingKbTree = false, kbError = res.error.message)
                     }
@@ -521,7 +577,8 @@ class ChatViewModel(
         // 重发前先掐掉上一次在途的流（见类注释第 3 条）
         streamJob?.cancel()
 
-        streamJob = viewModelScope.launch {
+        val activeLibId = libraryRepository?.currentLibraryId
+        streamJob = scope.launch {
             var receivedToken = false
             // final 帧暂存，只在"一个 token 都没收到"时兜底
             var finalText = ""
@@ -531,6 +588,7 @@ class ChatViewModel(
                 convId = convId,
                 kbNodeIds = kbScope?.nodeIds,
                 kbNodeName = kbScope?.name,
+                libraryId = activeLibId,
             ).collect { event ->
                 when (event) {
                     is ChatEvent.Token -> {
@@ -582,7 +640,7 @@ class ChatViewModel(
                         val tail = _uiState.value.messages.lastOrNull()
                         if (tail != null && !tail.failed && (tail.content.isNotBlank() || tail.hasProcess)) {
                             conversationRepository.rememberActiveConversation(userName, convId)
-                            viewModelScope.launch {
+                            scope.launch {
                                 fetchConversationsInternal(selectInitialIfEmpty = false, showLoading = false)
                             }
                         }
@@ -623,6 +681,7 @@ class ChatViewModel(
         // ViewModel 销毁（离开页面栈）时掐断在途请求，别让连接悬着
         streamJob?.cancel()
         loadConvJob?.cancel()
+        kbJob?.cancel()
         highlightJob?.cancel()
     }
 }
