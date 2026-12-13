@@ -63,8 +63,27 @@ def test_missing_token_error_is_actionable():
     assert "/api/v1/auth/login" in msg
 
 
-def test_valid_token_resolves_user_id_and_tolerates_bearer_prefix():
+def test_valid_token_resolves_user_id_and_tolerates_bearer_prefix(tmp_path, monkeypatch):
     """宿主常把整条 Authorization 头粘进配置 —— 那不是协议错，不该让人排查半天。"""
+    import sqlite3
+    from app.core import auth as auth_core
+
+    # `get_current_user_from_token` 会查 users.status（2026-11-16 起），隔离到 tmp 库避免依赖本机 data/。
+    db = tmp_path / "knowledge" / "knowledge.db"
+    db.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(db))
+    conn.execute(
+        "CREATE TABLE users (id INTEGER PRIMARY KEY AUTOINCREMENT, username TEXT UNIQUE NOT NULL,"
+        " password_hash TEXT NOT NULL, created_at TEXT DEFAULT (datetime('now')),"
+        " status TEXT DEFAULT 'active', role TEXT DEFAULT 'user', last_login_at TEXT)"
+    )
+    conn.execute(
+        "INSERT INTO users (id, username, password_hash, status) VALUES (7, 'u7', 'x', 'active')"
+    )
+    conn.commit()
+    conn.close()
+    monkeypatch.setattr(auth_core, "_users_db_path", lambda: db)
+
     token = create_access_token(7)
     assert gateway.resolve_user(token) == 7
     assert gateway.resolve_user(f"Bearer {token}") == 7
