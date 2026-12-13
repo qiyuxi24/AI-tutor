@@ -9,11 +9,13 @@
 - 删库走唯一删除收口：`KnowledgeGraph.remove_library_nodes` +
   `KbManager.delete_library_docs` + `QuizManager.delete_library_questions`。
 """
+import logging
 import math
+import secrets
 import sqlite3
 import threading
-import uuid
 from contextlib import closing
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
@@ -22,8 +24,20 @@ from app.core.kb.kb_manager import KbManager, kb_manager as default_kb_manager
 from app.core.knowledge_graph import KnowledgeGraph
 from app.core.quiz.quiz_store import QuizManager, quiz_manager as default_quiz_manager
 
+logger = logging.getLogger("ai-tutor")
+
 _USER_LOCKS_GUARD = threading.Lock()
 _USER_LOCKS: dict[tuple[str, int], threading.RLock] = {}
+
+
+def _utc_iso_now() -> str:
+    """UTC ISO-8601 时间戳（固定 Z 结尾，用于 published_at / updated_at 排序与跨端展示）。"""
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _escape_like(text: str) -> str:
+    """转义 SQL LIKE 通配符（配合 ESCAPE '\\' 防止 `%` / `_` 匹配全表）。"""
+    return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
 def user_library_lock(db_path: Path, user_id: int) -> threading.RLock:
@@ -265,7 +279,9 @@ class LibraryStore:
         if visibility not in ("private", "public"):
             raise ValueError(f"无效的可见性取值：{visibility}")
 
-        lib_id = f"lib_{uuid.uuid4().hex[:12]}"
+        lib_id = f"lib_{secrets.token_hex(6)}"
+        now_iso = _utc_iso_now()
+        pub_at = now_iso if visibility == "public" else None
         with closing(self._connect()) as conn:
             with conn:
                 if is_default:
@@ -278,9 +294,9 @@ class LibraryStore:
                     INSERT INTO libraries (
                         id, user_id, name, subject, description, visibility, is_default,
                         forked_from, forked_from_name, forked_from_owner,
-                        created_at, updated_at
+                        published_at, created_at, updated_at
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'), datetime('now'))
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         lib_id,
@@ -293,6 +309,9 @@ class LibraryStore:
                         forked_from,
                         (forked_from_name or "").strip(),
                         (forked_from_owner or "").strip(),
+                        pub_at,
+                        now_iso,
+                        now_iso,
                     ),
                 )
             row = conn.execute(
@@ -435,13 +454,311 @@ class LibraryStore:
         with closing(self._connect()) as conn:
             with conn:
                 cur = conn.execute(
-                    f"UPDATE libraries SET {set_clause}, updated_at = datetime('now')"
+                    f"UPDATE libraries SET {set_clause}, updated_at = ?"
                     " WHERE id = ?",
-                    (*updates.values(), library_id),
+                    (*updates.values(), _utc_iso_now(), library_id),
                 )
                 if cur.rowcount == 0:
                     return None
         return self.get_library(library_id, actor_id=actor_id)
+
+    # ────────────────────────────────────────────
+    #  广场发布 / 撤回 / 查询 / Fork 辅助
+    # ────────────────────────────────────────────
+
+    def publish_library(
+        self,
+        library_id: str,
+        owner_id: int,
+        *,
+        description: Optional[str] = None,
+        subject: Optional[str] = None,
+    ) -> Optional[dict]:
+        """将自有库发布到广场；已是 public 时保留原 published_at（防重复发布刷 recent 榜）。"""
+        now_iso = _utc_iso_now()
+        with closing(self._connect()) as conn:
+            with conn:
+                row = conn.execute(
+                    "SELECT user_id, visibility, published_at FROM libraries WHERE id = ?",
+                    (library_id,),
+                ).fetchone()
+                if row is None:
+                    return None
+                if int(row["user_id"]) != owner_id:
+                    raise PermissionError("只有库所有者才能发布知识库")
+                was_public = row["visibility"] == "public"
+                published_at = (
+                    row["published_at"]
+                    if (was_public and row["published_at"])
+                    else now_iso
+                )
+                updates: dict[str, Optional[str]] = {
+                    "visibility": "public",
+                    "published_at": published_at,
+                    "updated_at": now_iso,
+                }
+                if description is not None:
+                    updates["description"] = description.strip()
+                if subject is not None:
+                    updates["subject"] = subject.strip()
+                set_clause = ", ".join(f"{k} = ?" for k in updates)
+                conn.execute(
+                    f"UPDATE libraries SET {set_clause} WHERE id = ? AND user_id = ?",
+                    (*updates.values(), library_id, owner_id),
+                )
+        return self.get_library(library_id, actor_id=owner_id)
+
+    def unpublish_library(self, library_id: str, owner_id: int) -> Optional[dict]:
+        """从广场撤回为私有（保留 fork_count，不影响他人已 Fork 副本）。"""
+        now_iso = _utc_iso_now()
+        with closing(self._connect()) as conn:
+            with conn:
+                row = conn.execute(
+                    "SELECT user_id FROM libraries WHERE id = ?",
+                    (library_id,),
+                ).fetchone()
+                if row is None:
+                    return None
+                if int(row["user_id"]) != owner_id:
+                    raise PermissionError("只有库所有者才能撤回知识库")
+                conn.execute(
+                    "UPDATE libraries SET visibility = 'private', updated_at = ?"
+                    " WHERE id = ? AND user_id = ?",
+                    (now_iso, library_id, owner_id),
+                )
+        return self.get_library(library_id, actor_id=owner_id)
+
+    def find_user_fork_of(self, user_id: int, source_library_id: str) -> Optional[str]:
+        """查找用户最近一次 Fork 自 `source_library_id` 的自有副本 ID，未 Fork 返回 None。"""
+        with closing(self._connect()) as conn:
+            row = conn.execute(
+                "SELECT id FROM libraries WHERE user_id = ? AND forked_from = ?"
+                " ORDER BY created_at DESC, rowid DESC LIMIT 1",
+                (user_id, source_library_id),
+            ).fetchone()
+            return str(row["id"]) if row else None
+
+    def has_user_forked(self, user_id: int, source_library_id: str) -> bool:
+        return self.find_user_fork_of(user_id, source_library_id) is not None
+
+    def increment_fork_count(self, library_id: str) -> None:
+        """原子递增源库 fork_count。"""
+        with closing(self._connect()) as conn:
+            with conn:
+                conn.execute(
+                    "UPDATE libraries SET fork_count = fork_count + 1 WHERE id = ?",
+                    (library_id,),
+                )
+
+    def resolve_unique_name(self, user_id: int, base_name: str) -> str:
+        """若 `user_id` 已有同名自有库，自动追加 ` (副本)` / ` (副本 2)` 等后缀避免混淆。"""
+        clean = (base_name or "").strip() or "未命名知识库"
+        with closing(self._connect()) as conn:
+            existing = {
+                str(r["name"])
+                for r in conn.execute(
+                    "SELECT name FROM libraries WHERE user_id = ?", (user_id,)
+                ).fetchall()
+            }
+        if clean not in existing:
+            return clean
+        cand = f"{clean} (副本)"
+        if cand not in existing:
+            return cand
+        idx = 2
+        while True:
+            cand = f"{clean} (副本 {idx})"
+            if cand not in existing:
+                return cand
+            idx += 1
+
+    def list_public_libraries(
+        self,
+        *,
+        actor_id: Optional[int] = None,
+        q: str = "",
+        subject: str = "",
+        sort: str = "popular",
+        page: int = 1,
+        page_size: int = 20,
+    ) -> dict:
+        """列出广场公开知识库（含 LIKE 通配符转义、分页与当前用户 already_forked_library_id）。"""
+        page = max(1, int(page))
+        page_size = max(1, min(30, int(page_size)))
+        clauses = ["l.visibility = 'public'"]
+        params: list = []
+
+        subj = (subject or "").strip()
+        if subj:
+            clauses.append("l.subject = ?")
+            params.append(subj)
+
+        kw = (q or "").strip()
+        if kw:
+            pattern = f"%{_escape_like(kw)}%"
+            clauses.append(
+                "(l.name LIKE ? ESCAPE '\\'"
+                " OR l.description LIKE ? ESCAPE '\\'"
+                " OR l.subject LIKE ? ESCAPE '\\'"
+                " OR COALESCE(u.username, '') LIKE ? ESCAPE '\\')"
+            )
+            params.extend([pattern, pattern, pattern, pattern])
+
+        where_sql = " AND ".join(clauses)
+        if sort == "recent":
+            order_sql = "ORDER BY COALESCE(l.published_at, '') DESC, l.created_at DESC, l.rowid DESC"
+        else:
+            order_sql = (
+                "ORDER BY l.fork_count DESC, COALESCE(l.published_at, '') DESC,"
+                " l.created_at DESC, l.rowid DESC"
+            )
+
+        with closing(self._connect()) as conn:
+            total_items = int(
+                conn.execute(
+                    f"SELECT COUNT(*) FROM libraries l"
+                    f" LEFT JOIN users u ON u.id = l.user_id"
+                    f" WHERE {where_sql}",
+                    params,
+                ).fetchone()[0]
+                or 0
+            )
+            total_pages = max(1, math.ceil(total_items / page_size)) if total_items else 1
+            offset = (page - 1) * page_size
+            rows = [
+                dict(r)
+                for r in conn.execute(
+                    f"""
+                    SELECT l.*, COALESCE(u.username, '') AS owner_username
+                    FROM libraries l
+                    LEFT JOIN users u ON u.id = l.user_id
+                    WHERE {where_sql}
+                    {order_sql}
+                    LIMIT ? OFFSET ?
+                    """,
+                    (*params, page_size, offset),
+                ).fetchall()
+            ]
+            counts_map = self._batch_counts_for(conn, rows)
+            forked_map: dict[str, str] = {}
+            if actor_id is not None and rows:
+                lib_ids = [str(r["id"]) for r in rows]
+                marks = ",".join("?" * len(lib_ids))
+                for fr in conn.execute(
+                    f"SELECT forked_from, id FROM libraries"
+                    f" WHERE user_id = ? AND forked_from IN ({marks})"
+                    f" ORDER BY created_at DESC, rowid DESC",
+                    (actor_id, *lib_ids),
+                ).fetchall():
+                    src_id = str(fr["forked_from"])
+                    if src_id not in forked_map:
+                        forked_map[src_id] = str(fr["id"])
+
+            items = []
+            for r in rows:
+                role = self._resolve_role_in_conn(conn, r, actor_id)
+                summary = self._format_summary(
+                    conn, r, my_role=role, counts=counts_map.get(r["id"])
+                )
+                summary["already_forked_library_id"] = forked_map.get(r["id"])
+                items.append(summary)
+
+            return {
+                "items": items,
+                "pagination": {
+                    "page": page,
+                    "page_size": page_size,
+                    "total_items": total_items,
+                    "total_pages": total_pages,
+                },
+            }
+
+    def list_public_subjects(self) -> list[dict]:
+        """统计广场公开库的学科分布（count DESC, subject ASC）。"""
+        with closing(self._connect()) as conn:
+            rows = conn.execute(
+                """
+                SELECT subject, COUNT(*) AS cnt
+                FROM libraries
+                WHERE visibility = 'public' AND subject != ''
+                GROUP BY subject
+                ORDER BY cnt DESC, subject ASC
+                """
+            ).fetchall()
+            return [{"subject": str(r["subject"]), "count": int(r["cnt"])} for r in rows]
+
+    def _purge_library_media(
+        self,
+        library_id: str,
+        owner_id: int,
+        *,
+        delete_library_row: bool = True,
+        best_effort: bool = True,
+        rag_manager=None,
+    ) -> None:
+        """全介质清理单个知识库的全部数据（供 `delete_library` 与 Fork 失败回滚共用）。
+
+        - `best_effort=True`（回滚模式）：每个介质独立 `try/except`，单介质失败不阻断后续清理；
+        - `best_effort=False`（正式删库模式）：清理异常向上抛出。
+        - 绝不影响 `owner_id` 名下其他知识库的图谱/文档/题库/索引。
+        """
+        def _run_step(label: str, fn) -> None:
+            if not best_effort:
+                fn()
+                return
+            try:
+                fn()
+            except Exception as e:  # noqa: BLE001
+                logger.warning(f"清理知识库介质失败 ({label}, lib={library_id}, uid={owner_id}): {e}")
+
+        # 1. 清理图谱节点（含 MD / 小节目录 / 边 / 别名 / 账本 / 孤儿题 / RAG 索引）
+        def _purge_kg() -> None:
+            kg = KnowledgeGraph(user_id=owner_id, data_dir=self.knowledge_dir, library_id=library_id)
+            try:
+                node_ids = [
+                    r["id"]
+                    for r in kg._conn.execute(
+                        "SELECT id FROM nodes WHERE user_id = ? AND library_id = ?",
+                        (owner_id, library_id),
+                    ).fetchall()
+                ]
+                kg.remove_library_nodes(library_id)
+                if rag_manager is not None and node_ids:
+                    rag_db = rag_manager.data_dir / str(owner_id) / "rag.db"
+                    if owner_id in rag_manager._stores or rag_db.exists():
+                        vec = rag_manager._get_store(owner_id)
+                        for nid in node_ids:
+                            vec.delete_node_chunks(owner_id, nid)
+                    whoosh_dir = rag_manager.data_dir / str(owner_id) / "whoosh_index"
+                    if owner_id in rag_manager._sparse or whoosh_dir.exists():
+                        rag_manager._get_sparse(owner_id).delete_chunks(
+                            node_ids, raise_on_error=True
+                        )
+            finally:
+                kg.close()
+
+        _run_step("kg", _purge_kg)
+
+        # 2. 清理 KB 目录、文档、原件、截图、导入任务、向量与稀疏索引
+        _run_step("kb", lambda: self.kb_mgr.delete_library_docs(owner_id, library_id))
+
+        # 3. 清理题库题目与关联作答
+        _run_step("quiz", lambda: self.quiz_mgr.delete_library_questions(owner_id, library_id))
+
+        # 4. 删除库实体与成员关系（回滚模式一步收口；delete_library 另有默认库递补逻辑）
+        if delete_library_row:
+            def _purge_row() -> None:
+                with closing(self._connect()) as conn:
+                    with conn:
+                        conn.execute(
+                            "DELETE FROM library_members WHERE library_id = ?", (library_id,)
+                        )
+                        conn.execute(
+                            "DELETE FROM libraries WHERE id = ? AND user_id = ?",
+                            (library_id, owner_id),
+                        )
+
+            _run_step("library_row", _purge_row)
 
     def delete_library(self, library_id: str, owner_id: int) -> dict:
         """删除知识库并全介质清零（图谱节点/小节/RAG + KB/原件/截图 + 题库 + 成员）。"""
@@ -480,18 +797,13 @@ class LibraryStore:
                         conn.execute("ROLLBACK")
                     raise
 
-            # 1. 清理图谱节点（含 MD / 小节目录 / 边 / 别名 / RAG 索引 / 孤儿题）
-            kg = KnowledgeGraph(user_id=owner_id, data_dir=self.knowledge_dir, library_id=library_id)
-            try:
-                kg.remove_library_nodes(library_id)
-            finally:
-                kg.close()
-
-            # 2. 清理 KB 目录、文档、原件、截图、导入任务、向量与稀疏索引
-            self.kb_mgr.delete_library_docs(owner_id, library_id)
-
-            # 3. 清理题库题目与关联作答
-            self.quiz_mgr.delete_library_questions(owner_id, library_id)
+            # 1-3. 复用统一全介质清理收口（不吞异常；库行删除在下方与默认库递补原子执行）
+            self._purge_library_media(
+                library_id,
+                owner_id,
+                delete_library_row=False,
+                best_effort=False,
+            )
 
             # 4. 原子删除库行，若删除了默认库则自动递补最早剩余自有库
             with closing(self._connect()) as conn:
