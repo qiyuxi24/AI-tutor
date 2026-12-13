@@ -22,16 +22,20 @@
  * 「未分类」是后端合成的分组（无学科归属的节点），排在列表末尾、样式弱化。
  */
 
-import { storeToRefs } from 'pinia'
+import { computed } from 'vue'
+import { getActivePinia, storeToRefs } from 'pinia'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { confirmAction } from '../utils/feedback'
 import { useChatStore } from '../stores/chatStore'
+import { useLibraryStore } from '../stores/libraryStore.js'
 import { useContextMenu } from '../utils/contextMenu'
 import ContextMenu from './ContextMenu.vue'
 import ItemMoreButton from './ItemMoreButton.vue'
 import AppIcon from './AppIcon.vue'
 
 const store = useChatStore()
+const libraryStore = getActivePinia() ? useLibraryStore() : null
+const canWrite = computed(() => (libraryStore ? libraryStore.canWrite : true))
 const { subjectSummaries, currentSubject, graphOverall } = storeToRefs(store)
 
 // 条目菜单：与画布共用同一套开关，由常驻三点按钮触发；targetData = 该学科摘要对象
@@ -58,6 +62,7 @@ function masteryPct(s) {
  * 重命名学科：只改课名（该学科的知识点与主题树一起改名），知识点内容不动。
  */
 async function handleRename() {
+  if (!canWrite.value) return
   const s = menuSubject.value
   if (!s) return
   let value
@@ -90,6 +95,7 @@ async function handleRename() {
  * 只删图谱（节点/关系/节点正文），知识库里的教材原文与向量索引不动 —— 可重新建图。
  */
 async function handleDelete() {
+  if (!canWrite.value) return
   const s = menuSubject.value
   if (!s) return
   const ok = await confirmAction(
@@ -149,6 +155,7 @@ async function handleDelete() {
         </span>
 
         <ItemMoreButton
+          v-if="canWrite"
           title="重命名 / 删除"
           @click="openMenuAt($event, 'subject', s)"
         />

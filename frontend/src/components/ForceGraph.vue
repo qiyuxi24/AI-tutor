@@ -15,8 +15,10 @@
  */
 
 import { ref, computed, onMounted, onUnmounted, watch } from 'vue'
+import { getActivePinia } from 'pinia'
 import ContextMenu from './ContextMenu.vue'
 import EditDialog from './EditDialog.vue'
+import { useLibraryStore } from '../stores/libraryStore.js'
 import { notifyError, confirmAction } from '../utils/feedback'
 import { useGraphForces } from '../utils/graphForces'
 import { useContextMenu } from '../utils/contextMenu'
@@ -36,7 +38,11 @@ const props = defineProps({
   refreshInterval: { type: Number, default: 30000 },
   // 来源高亮：命中的节点 id 数组（知识库右键「在图谱中显示」用），非空即加醒目描边
   sourceNodes: { type: Array, default: () => [] },
+  readonly: { type: Boolean, default: false },
 })
+
+const libraryStore = getActivePinia() ? useLibraryStore() : null
+const canWrite = computed(() => !props.readonly && (libraryStore ? libraryStore.canWrite : true))
 
 /* ================================================================
    组件 Events
@@ -95,7 +101,10 @@ onMounted(() => {
     handlers: {
       onNodeClick: (nodeId) => emit('node-click', nodeId),
       onNodeDblClick: (nodeId) => emit('node-dblclick', nodeId),
-      onContextMenu: (event, type, data) => showContextMenu(event, type, data),
+      onContextMenu: (event, type, data) => {
+        if (!canWrite.value) return
+        showContextMenu(event, type, data)
+      },
       onZoomChange: (k) => { currentZoom.value = k },
       // 点空白：收起右键菜单
       onCanvasClick: () => { if (menuVisible.value) menuVisible.value = false },
@@ -147,22 +156,26 @@ function zoomReset() { engine?.zoomReset() }
    右键菜单事件 → 编辑弹窗 / 图操作
    ================================================================ */
 function handleCreateNode() {
+  if (!canWrite.value) return
   dialogMode.value = 'create-node'
   dialogData.value = {}
   dialogVisible.value = true
 }
 
 function handleEditNode(nodeData) {
+  if (!canWrite.value) return
   dialogMode.value = 'edit-node'
   dialogData.value = nodeData
   dialogVisible.value = true
 }
 
 function handleAddEdgeFromNode(nodeId) {
+  if (!canWrite.value) return
   engine?.startEdgeDrawing(nodeId)
 }
 
 function handleEditEdge(edgeData) {
+  if (!canWrite.value) return
   dialogMode.value = 'edit-edge'
   dialogData.value = { ...edgeData.edge }
   dialogVisible.value = true
@@ -172,7 +185,7 @@ function handleEditEdge(edgeData) {
    连线模式落点 → 建边（成功后补开"编辑边"弹窗）
    ================================================================ */
 async function handleDrawTarget(fromId, toId) {
-  if (!fromId) return
+  if (!canWrite.value || !fromId) return
   if (toId === fromId) {
     notifyError('不能连接到自身')
     return
@@ -209,12 +222,14 @@ async function handleDrawTarget(fromId, toId) {
    删除操作
    ================================================================ */
 async function handleDeleteNode(nodeId) {
+  if (!canWrite.value) return
   const ok = await confirmAction(`确定删除节点「${nodeId}」及其所有关联边吗？此操作不可撤销。`)
   if (!ok) return
   emit('graph-action', { action: 'delete-node', payload: { nodeId } })
 }
 
 async function handleDeleteEdge(edgeData) {
+  if (!canWrite.value) return
   const ok = await confirmAction('确定删除这条边吗？此操作不可撤销。')
   if (!ok) return
   emit('graph-action', { action: 'delete-edge', payload: { edgeId: edgeData.edge.edgeId } })
@@ -325,7 +340,7 @@ defineExpose({ focusNode })
         <AppIcon name="target" :size="32" />
       </div>
       <p>该学科还没有知识点</p>
-      <p class="empty-hint">右键空白处新建，或让 AI 从资料建图</p>
+      <p class="empty-hint">{{ canWrite ? '右键空白处新建，或让 AI 从资料建图' : '当前知识库为只读，Fork 到自己名下后可编辑' }}</p>
     </div>
 
     <!-- 缩放控制 -->

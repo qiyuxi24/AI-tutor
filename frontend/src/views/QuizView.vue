@@ -9,12 +9,15 @@
  *   - 判分：客观题规则判分、简答题 LLM 判分，展示解析
  */
 
-import { ref, computed, watch, onMounted, onUnmounted } from 'vue'
+import { ref, computed, getCurrentInstance, watch, onMounted, onUnmounted } from 'vue'
 import { ElMessage } from 'element-plus'
 import AppIcon from '../components/AppIcon.vue'
 import SidePanel from '../components/SidePanel.vue'
 import QuizHistorySidebar from '../components/QuizHistorySidebar.vue'
 import KbTextPreviewDialog from '../components/KbTextPreviewDialog.vue'
+import ReadOnlyForkBanner from '../components/ReadOnlyForkBanner.vue'
+import { useLibraryStore } from '../stores/libraryStore.js'
+import { useModalDialog } from '../utils/useModalDialog.js'
 import {
   generateQuiz,
   previewQuizPlan,
@@ -60,6 +63,24 @@ const props = defineProps({
 })
 
 const emit = defineEmits(['mastery-changed'])
+
+// ─── 知识库学习权限（E-LIB-004 门控；独立单测未装 Pinia 时保持可学默认且零 Vue 警告）───
+const pinia = getCurrentInstance()?.appContext?.app?.config?.globalProperties?.$pinia || null
+const libraryStore = pinia ? useLibraryStore(pinia) : null
+const canStudy = computed(() => (libraryStore ? libraryStore.canStudy : true))
+const forkGuideRef = ref(null)
+const forkGuideTitleId = `quiz-fork-title-${Math.random().toString(36).slice(2, 8)}`
+const forkGuideVisible = ref(false)
+const { handleDialogClose: handleForkGuideClose } = useModalDialog(
+  forkGuideRef,
+  () => forkGuideVisible.value,
+  () => { forkGuideVisible.value = false },
+)
+
+function isStudyRequiresForkError(err) {
+  const detail = String(err?.response?.data?.detail || err?.message || '')
+  return detail.includes('E-LIB-004')
+}
 
 // ─── 出题配置（三模式：自动按内容定题量 / 手动定题量 / 按题型配比）───
 const subject = ref('')               // 主题/知识点
@@ -117,8 +138,8 @@ const planTypeLabels = {
 const planTotal = computed(() => sumPlanRows(planRows.value))
 const planSubmittable = computed(() => isPlanSubmittable(planTotal.value))
 
-/** 开始出题能不能点：配比模式合计 0 或超上限时禁掉（其余模式由后端兜底） */
-const canSubmit = computed(() => countMode.value !== 'plan' || planSubmittable.value)
+/** 开始出题能不能点：他人库不可直接出题/学习；配比模式合计 0 或超上限时禁掉 */
+const canSubmit = computed(() => canStudy.value && (countMode.value !== 'plan' || planSubmittable.value))
 
 const planHint = computed(() => {
   if (countMode.value !== 'plan') return ''
@@ -242,6 +263,10 @@ function currentPayload() {
 }
 
 async function handleGenerate() {
+  if (!canStudy.value) {
+    forkGuideVisible.value = true
+    return
+  }
   const subj = subject.value.trim()
   if (!subj) {
     genError.value = '请输入出题主题或知识点，如"二叉树遍历"'
@@ -292,6 +317,10 @@ async function handleGenerate() {
       loadBatches()   // 新出的这套题立即计入历史角标
     }
   } catch (e) {
+    if (isStudyRequiresForkError(e)) {
+      forkGuideVisible.value = true
+      return
+    }
     genError.value = e.response?.data?.detail || e.message || '出题失败'
     ElMessage.error(genError.value)
   } finally {
@@ -376,6 +405,10 @@ function handleAnswer(q, val) {
 }
 
 async function handleGrade(q) {
+  if (!canStudy.value) {
+    forkGuideVisible.value = true
+    return
+  }
   const a = answers.value[q.localIdx]
   if (!isAnswered(q)) {
     ElMessage.warning('请先作答再判分')
@@ -402,6 +435,10 @@ async function handleGrade(q) {
     // 图谱真被改了才让父级刷新 —— 纯出题（无 graphNodeId）永远不带这些字段
     if (d.mastery_note || d.section_note) emit('mastery-changed')
   } catch (e) {
+    if (isStudyRequiresForkError(e)) {
+      forkGuideVisible.value = true
+      return
+    }
     ElMessage.error(e.response?.data?.detail || '判分失败')
   } finally {
     submittingId.value = null
@@ -644,6 +681,8 @@ onMounted(() => {
             <h2 class="page-title">出题</h2>
           </div>
         </header>
+
+        <ReadOnlyForkBanner v-if="!canStudy" class="quiz-fork-banner" />
 
         <!-- 出题配置 -->
         <section class="quiz-config">
@@ -910,7 +949,8 @@ onMounted(() => {
                 type="primary"
                 plain
                 :loading="submittingId === q.localIdx"
-                :disabled="!!results[q.localIdx]"
+                :disabled="!!results[q.localIdx] || !canStudy"
+                :title="!canStudy ? '他人知识库不可直接判分，请先 Fork 到自己名下' : ''"
                 @click="handleGrade(q)"
               >
                 判分
@@ -961,6 +1001,31 @@ onMounted(() => {
         </button>
       </template>
     </KbTextPreviewDialog>
+
+    <!-- E-LIB-004 Fork 引导弹窗 -->
+    <dialog
+      ref="forkGuideRef"
+      class="quiz-fork-dialog"
+      closedby="any"
+      :aria-labelledby="forkGuideTitleId"
+      @close="handleForkGuideClose"
+    >
+      <div class="modal-header">
+        <h1 :id="forkGuideTitleId" class="modal-title">Fork 到自己名下后即可开始刷题</h1>
+        <button type="button" class="modal-close" aria-label="关闭" @click="forkGuideVisible = false">
+          <AppIcon name="x" :size="15" />
+        </button>
+      </div>
+      <div class="modal-body quiz-fork-dialog-body">
+        <p class="field-hint">
+          当前正在浏览他人知识库，为保护各自学习轨迹与掌握度记录，请先一键 Fork 为自己的私有库再出题或判分。
+        </p>
+        <ReadOnlyForkBanner v-if="forkGuideVisible" @forked="forkGuideVisible = false" />
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-secondary btn-sm" @click="forkGuideVisible = false">关闭</button>
+      </div>
+    </dialog>
   </div>
 </template>
 
@@ -990,6 +1055,39 @@ onMounted(() => {
 .qc-header-main {
   flex: 1;
   min-width: 0;
+}
+
+.quiz-fork-banner {
+  margin-bottom: 14px;
+}
+
+.quiz-fork-dialog {
+  margin: auto;
+  padding: 0;
+  width: min(500px, 92vw);
+  border: 1px solid var(--color-border-default);
+  border-radius: var(--radius-lg);
+  background: var(--color-bg-card);
+  color: var(--color-text-primary);
+  box-shadow: var(--shadow-popup);
+  overflow: hidden;
+}
+.quiz-fork-dialog[open] {
+  display: flex;
+  flex-direction: column;
+}
+.quiz-fork-dialog:modal {
+  overscroll-behavior: contain;
+}
+.quiz-fork-dialog::backdrop {
+  background: var(--color-bg-overlay);
+  overflow: hidden;
+  overscroll-behavior: contain;
+}
+.quiz-fork-dialog-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
 }
 
 /* 配置区 */

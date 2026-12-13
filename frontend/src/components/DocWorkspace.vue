@@ -55,9 +55,15 @@ const props = defineProps({
   emptyTitle: { type: String, default: '从左侧选择一个文件开始阅读' },
   emptyHint: { type: String, default: 'Markdown / 纯文本可以直接在右侧编辑并保存' },
   lecture: { type: Boolean, default: false },
+  /** 进入编辑前异步守卫（如抢占节点编辑锁）；返回 false 则保持只读 */
+  beforeEdit: { type: Function, default: null },
+  /** 外部只读提示原因（如 "bob 正在编辑此节点"）；非空时禁用编辑并展示提示条 */
+  readonlyReason: { type: String, default: '' },
+  /** 外部写权限门控（默认 true 保持向后兼容） */
+  canEdit: { type: Boolean, default: true },
 })
 
-const emit = defineEmits(['dirty', 'open-lecture'])
+const emit = defineEmits(['dirty', 'open-lecture', 'edit-end', 'edit-activity'])
 
 /* ── 读取态 ── */
 const loading = ref(false)
@@ -91,8 +97,12 @@ const assetUrls = []
 
 const html = computed(() => renderMarkdown(markdown.value))
 const dirty = computed(() => editing.value && editText.value !== originalText.value)
+const effectiveEditable = computed(() => editable.value && props.canEdit)
 
 watch(dirty, (v) => emit('dirty', v))
+watch(editText, () => {
+  if (editing.value) emit('edit-activity')
+})
 
 /** 有原件才按原件分派；拿不到原件（历史数据 404）就回落正文。
  *  扩展名两处来源同义：知识库目录树给的是后端字段 `file_type`，节点侧传 `fileType` ——
@@ -112,6 +122,10 @@ function revokeAssets() {
 }
 
 onBeforeUnmount(() => {
+  if (editing.value) {
+    editing.value = false
+    emit('edit-end', { reason: 'unmount' })
+  }
   revoke()
   revokeAssets()
 })
@@ -250,7 +264,8 @@ function handleBodyClick(event) {
   window.open(link.getAttribute('href'), '_blank', 'noopener,noreferrer')
 }
 
-function reset() {
+function reset(reason = 'doc-change') {
+  const wasEditing = editing.value
   revoke()
   revokeAssets()
   markdown.value = ''
@@ -266,6 +281,7 @@ function reset() {
   originalText.value = ''
   saveError.value = ''
   saving.value = false
+  if (wasEditing) emit('edit-end', { reason })
 }
 
 async function load() {
@@ -326,9 +342,15 @@ watch(html, async () => {
 /* ── 编辑 ── */
 
 async function startEdit() {
-  if (!props.doc) return
+  if (!props.doc || !effectiveEditable.value || props.readonlyReason) return
   loading.value = true
+  let acquired = false
   try {
+    if (typeof props.beforeEdit === 'function') {
+      const allowed = await props.beforeEdit(props.doc)
+      if (!allowed) return
+      acquired = true
+    }
     // 必须拿全文：数据源的 loadText 对编辑场景应返回完整正文（知识库传 full=true）
     const res = await props.loadText({ ...props.doc, full: true })
     const text = res?.text ?? markdown.value
@@ -339,6 +361,9 @@ async function startEdit() {
     await nextTick()
     revokeAssets()
   } catch (e) {
+    if (acquired && !editing.value) {
+      emit('edit-end', { reason: 'load-error' })
+    }
     notifyWarning(e.response?.data?.detail || e.message || '读取正文失败')
   } finally {
     loading.value = false
@@ -347,9 +372,47 @@ async function startEdit() {
 
 function cancelEdit() {
   if (dirty.value && !confirmAction('放弃未保存的修改吗？')) return
+  const wasEditing = editing.value
   editing.value = false
   editText.value = originalText.value
   saveError.value = ''
+  if (wasEditing) emit('edit-end', { reason: 'cancel' })
+}
+
+/** 外部强制退出编辑态（如锁被所有者强释）；preserveDraft=true 保留草稿不丢字 */
+function forceExitEdit({ preserveDraft = false } = {}) {
+  const wasEditing = editing.value
+  editing.value = false
+  if (!preserveDraft) {
+    editText.value = originalText.value
+  }
+  saveError.value = ''
+  if (wasEditing) emit('edit-end', { reason: 'force', preserveDraft })
+}
+
+/** 刷新服务端最新正文（用于乐观并发 409 后重新加载最新版本） */
+async function reloadLatest({ keepEditing = false } = {}) {
+  if (!props.doc) return
+  loading.value = true
+  saveError.value = ''
+  try {
+    const res = await props.loadText({ ...props.doc, full: keepEditing, refresh: true })
+    applyTextResult(res)
+    if (keepEditing) {
+      editText.value = res?.text ?? markdown.value
+      originalText.value = editText.value
+    } else {
+      const wasEditing = editing.value
+      editing.value = false
+      editText.value = markdown.value
+      originalText.value = markdown.value
+      if (wasEditing) emit('edit-end', { reason: 'reload' })
+    }
+  } catch (e) {
+    notifyWarning(e.response?.data?.detail || e.message || '刷新最新内容失败')
+  } finally {
+    loading.value = false
+  }
 }
 
 async function save() {
@@ -364,6 +427,7 @@ async function save() {
     truncated.value = false
     originalText.value = editText.value
     editing.value = false
+    emit('edit-end', { reason: 'save' })
     notifySuccess('已保存')
     await nextTick()
     hydrateImages()
@@ -380,7 +444,14 @@ function canLeave() {
   return confirmAction('当前文件有未保存的修改，切换后将丢失。确定离开吗？')
 }
 
-defineExpose({ canLeave, startEdit })
+defineExpose({
+  canLeave,
+  startEdit,
+  forceExitEdit,
+  reloadLatest,
+  isEditing: editing,
+  getDraft: () => editText.value,
+})
 </script>
 
 <template>
@@ -398,7 +469,7 @@ defineExpose({ canLeave, startEdit })
       <header class="doc-head" :class="{ 'doc-head--bare': bare }">
         <div v-if="!bare" class="doc-head-main">
           <h2 class="doc-name" :title="doc.name">{{ doc.name }}</h2>
-          <span v-if="editable" class="doc-tag">可编辑</span>
+          <span v-if="effectiveEditable && !readonlyReason" class="doc-tag">可编辑</span>
           <span v-if="!editing && kind === 'text' && totalChars" class="doc-chars">
             {{ truncated
               ? `已显示 ${chars.toLocaleString()} / ${totalChars.toLocaleString()} 字`
@@ -416,7 +487,13 @@ defineExpose({ canLeave, startEdit })
             @click="emit('open-lecture', doc)"
           >看讲义</button>
           <template v-if="!editing">
-            <button v-if="editable" class="doc-btn doc-btn--primary" @click="startEdit">编辑</button>
+            <button
+              v-if="effectiveEditable"
+              class="doc-btn doc-btn--primary"
+              :disabled="!!readonlyReason"
+              :title="readonlyReason || '编辑正文'"
+              @click="startEdit"
+            >编辑</button>
           </template>
           <template v-else>
             <button class="doc-btn" @click="cancelEdit">取消</button>
@@ -426,6 +503,16 @@ defineExpose({ canLeave, startEdit })
           </template>
         </div>
       </header>
+
+      <!-- 协作锁只读提示条（他人持锁时展示 + 所有者强制解锁槽位） -->
+      <div v-if="readonlyReason" class="doc-readonly-bar" role="status">
+        <AppIcon name="lock" :size="13" />
+        <span class="doc-readonly-text">{{ readonlyReason }}</span>
+        <slot name="readonly-actions" />
+      </div>
+
+      <!-- 乐观并发冲突横幅槽位（保草稿刷新引导） -->
+      <slot name="conflict" :draft="editText" :reload="reloadLatest" />
 
       <!-- 编辑工具栏：模式切换（编辑时才有；动作按钮在上面那行） -->
       <div v-if="editing" class="doc-format">
@@ -612,6 +699,23 @@ defineExpose({ canLeave, startEdit })
 .doc-btn:disabled {
   opacity: 0.5;
   cursor: not-allowed;
+}
+
+.doc-readonly-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 14px;
+  border-bottom: 1px solid var(--color-border);
+  background: var(--color-warning-soft);
+  color: var(--color-warning);
+  font-size: 12px;
+  font-weight: 500;
+  flex-shrink: 0;
+}
+.doc-readonly-text {
+  flex: 1 1 auto;
+  min-width: 0;
 }
 
 /* ── 编辑工具栏（模式切换 + 动作） ── */
