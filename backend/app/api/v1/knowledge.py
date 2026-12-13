@@ -66,6 +66,7 @@ from app.core.kb.kb_manager import kb_manager
 from app.core.error_codes import ErrorCode, log_error
 from app.core.quiz.quiz_store import quiz_manager
 from app.core.auth import get_current_user, get_current_user_from_token
+from app.core.library_access import LibraryContext, require_library_access, unwrap_library_ctx
 from app.core.event_bus import GRAPH_UPDATED, broadcast, subscribe
 from app.core import notices
 from app.core.graph_analyzer import GraphAnalyzer
@@ -75,6 +76,12 @@ from app.models.schemas import (
 
 router = APIRouter()
 logger = logging.getLogger("ai-tutor")
+
+def _open_kg(ctx: LibraryContext) -> KnowledgeGraph:
+    if ctx.library_id is not None:
+        return KnowledgeGraph(user_id=ctx.owner_id, library_id=ctx.library_id)
+    return KnowledgeGraph(user_id=ctx.owner_id)
+
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -178,7 +185,7 @@ async def pending_notices(since: float | None = Query(
 @router.get("/knowledge/graph")
 async def get_graph(subject: str | None = Query(None, description="可选：按学科过滤图谱，如'数据结构'"),
                     board: str | None = Query(None, description="可选：按知识板块过滤，需同时指定 subject"),
-                    user_id: int = Depends(get_current_user)):
+                    user_id: LibraryContext = Depends(require_library_access("read"))):
     """
     按需返回知识图谱数据（通过 graph_middleware 切片）。
 
@@ -192,7 +199,8 @@ async def get_graph(subject: str | None = Query(None, description="可选：按�
         2. GET /knowledge/boards?subject=X 拿某学科的板块列表
         3. GET /knowledge/graph?subject=X&board=Y 按板块拉取局部子图
     """
-    kg = KnowledgeGraph(user_id=user_id)
+    ctx = unwrap_library_ctx(user_id)
+    kg = _open_kg(ctx)
     try:
         return graph_middleware.slice_graph(kg, subject=subject, board=board)
     finally:
@@ -201,7 +209,7 @@ async def get_graph(subject: str | None = Query(None, description="可选：按�
 
 @router.delete("/knowledge/graph")
 async def delete_graph(subject: str = Query(..., description="要删除的学科名，如'数据结构'"),
-                       user_id: int = Depends(get_current_user)):
+                       user_id: LibraryContext = Depends(require_library_access("write"))):
     """删除**整个学科**的知识图谱：该学科的全部节点、边、主题层级与节点正文 MD。
 
     不可撤销。`nodes` 行删除后，其别名 / 掌握度事件 / 资料账本 / 主题归属随 FK 级联
@@ -217,16 +225,17 @@ async def delete_graph(subject: str = Query(..., description="要删除的学科
     RAG 索引清理已收口在 `KnowledgeGraph.remove_subject`（所有删除路径统一覆盖，
     见 `test_kg_rag_purge.py`），此处不再重复调用。
     """
+    ctx = unwrap_library_ctx(user_id)
     subj = (subject or "").strip()
     if not subj or subj == graph_middleware.SUBJECT_UNCLASSIFIED:
         raise HTTPException(
             status_code=400,
             detail="请指定要删除的学科名（「未分类」不是学科，不能整科删除）",
         )
-    if graph_generator.is_graph_building(user_id):
+    if graph_generator.is_graph_building(ctx.owner_id, library_id=ctx.library_id):
         raise HTTPException(status_code=409, detail="该学科正在建图，请等建图完成后再删除")
 
-    kg = KnowledgeGraph(user_id=user_id)
+    kg = _open_kg(ctx)
     try:
         result = kg.remove_subject(subj)   # 含 RAG 索引清理（收口在 kg 层）
     finally:
@@ -238,7 +247,7 @@ async def delete_graph(subject: str = Query(..., description="要删除的学科
 
 @router.patch("/knowledge/subject")
 async def rename_subject(req: RenameSubjectRequest,
-                         user_id: int = Depends(get_current_user)):
+                         user_id: LibraryContext = Depends(require_library_access("write"))):
     """学科改名：该学科全部节点的课名（含 tags 里的旧名）一起换。
 
     **只改课名**：知识点正文、板块归属、边、掌握度一概不动。
@@ -251,16 +260,17 @@ async def rename_subject(req: RenameSubjectRequest,
     参数非法（空名 / 新旧同名 / 新名已被其他学科占用）统一 400，detail 说明原因
     —— 同一种失败对前端而言都是"这次改名没做成、换个名字再试"，不必分状态码。
     """
+    ctx = unwrap_library_ctx(user_id)
     if graph_middleware.SUBJECT_UNCLASSIFIED in (req.old_name, req.new_name):
         raise HTTPException(status_code=400,
                             detail="「未分类」是系统合成的分组，不能作为学科名")
 
     # 建图中拒绝（与 DELETE /knowledge/graph 同源护栏，见 graph_generator.is_graph_building）：
     # 建图会把节点按**旧的** subject 重新写进来，改名会被覆盖成半成品。
-    if graph_generator.is_graph_building(user_id):
+    if graph_generator.is_graph_building(ctx.owner_id, library_id=ctx.library_id):
         raise HTTPException(status_code=409, detail="正在建图，请等建图完成后再改学科名")
 
-    kg = KnowledgeGraph(user_id=user_id)
+    kg = _open_kg(ctx)
     try:
         result = kg.rename_subject(req.old_name, req.new_name)
     except ValueError as e:
@@ -274,7 +284,7 @@ async def rename_subject(req: RenameSubjectRequest,
 
 @router.patch("/knowledge/board")
 async def rename_board(req: RenameBoardRequest,
-                       user_id: int = Depends(get_current_user)):
+                       user_id: LibraryContext = Depends(require_library_access("write"))):
     """板块改名：**只改分组名**，板块内的知识点、边、掌握度都不动。
 
     板块是 `nodes.board` 上的分组标签（无独立表），且**按学科隔离** —— 别的课下同名
@@ -283,11 +293,12 @@ async def rename_board(req: RenameBoardRequest,
     请求体：`{"subject": "数据结构", "old_name": "线性表", "new_name": "线性结构"}`
     返回：  `{"status": "ok", "subject", "old_board", "new_board", "renamed_nodes"}`
     """
+    ctx = unwrap_library_ctx(user_id)
     # 建图中拒绝（同 DELETE /knowledge/graph 的护栏）
-    if graph_generator.is_graph_building(user_id):
+    if graph_generator.is_graph_building(ctx.owner_id, library_id=ctx.library_id):
         raise HTTPException(status_code=409, detail="正在建图，请等建图完成后再改板块名")
 
-    kg = KnowledgeGraph(user_id=user_id)
+    kg = _open_kg(ctx)
     try:
         result = kg.rename_board(req.subject, req.old_name, req.new_name)
     except ValueError as e:
@@ -302,7 +313,7 @@ async def rename_board(req: RenameBoardRequest,
 @router.delete("/knowledge/board")
 async def delete_board(subject: str = Query(..., description="所属学科名"),
                        board: str = Query(..., description="要解散的板块名"),
-                       user_id: int = Depends(get_current_user)):
+                       user_id: LibraryContext = Depends(require_library_access("write"))):
     """解散知识板块：该板块下的节点回到「未分组」（`board = ''`）。
 
     **知识点一个都不删** —— 板块只是分组标签，摘掉标签不该带走正文、边与掌握度。
@@ -311,10 +322,11 @@ async def delete_board(subject: str = Query(..., description="所属学科名"),
 
     返回：`{"status": "ok", "subject", "board", "moved_nodes"}`
     """
-    if graph_generator.is_graph_building(user_id):
+    ctx = unwrap_library_ctx(user_id)
+    if graph_generator.is_graph_building(ctx.owner_id, library_id=ctx.library_id):
         raise HTTPException(status_code=409, detail="正在建图，请等建图完成后再解散板块")
 
-    kg = KnowledgeGraph(user_id=user_id)
+    kg = _open_kg(ctx)
     try:
         result = kg.remove_board(subject, board)
     except ValueError as e:
@@ -328,11 +340,12 @@ async def delete_board(subject: str = Query(..., description="所属学科名"),
 
 @router.get("/knowledge/boards")
 async def get_boards(subject: str = Query(..., description="学科名，如'数据结构'"),
-                     user_id: int = Depends(get_current_user)):
+                     user_id: LibraryContext = Depends(require_library_access("read"))):
     """
     返回指定学科下的知识板块列表（含节点数/掌握度统计），供板块侧栏按需导航。
     """
-    kg = KnowledgeGraph(user_id=user_id)
+    ctx = unwrap_library_ctx(user_id)
+    kg = _open_kg(ctx)
     try:
         return {
             "subject": subject,
@@ -344,7 +357,7 @@ async def get_boards(subject: str = Query(..., description="学科名，如'数�
 
 @router.post("/knowledge/graph/fill")
 async def fill_pending_graph(subject: str = Query(..., description="课名，如'数据结构'"),
-                             user_id: int = Depends(get_current_user)):
+                             user_id: LibraryContext = Depends(require_library_access("write"))):
     """断点续填：把该课**仍是骨架态**（`content_status='skeleton'`）的节点补上正文。
 
     场景：一次建图被中断（LLM 失败 / 进程重启 / 关页面），阶段 1 落下的骨架节点没填正文。
@@ -353,13 +366,14 @@ async def fill_pending_graph(subject: str = Query(..., description="课名，如
 
     填充失败不抛 HTTP 异常，由返回体汇报。
     """
-    kg = KnowledgeGraph(user_id=user_id)
+    ctx = unwrap_library_ctx(user_id)
+    kg = _open_kg(ctx)
     try:
-        result = await graph_generator.GraphGenerator(user_id=user_id).fill_pending_nodes(kg, subject)
+        result = await graph_generator.GraphGenerator(user_id=ctx.owner_id).fill_pending_nodes(kg, subject)
         if result["status"] == "ok" and result["filled"]:
             # P0-1：补上的正文要立刻可检索（写路径已在出口登记，这里落索引）
             from app.core.rag.node_indexer import flush
-            await flush(user_id, kg)
+            await flush(ctx.owner_id, kg)
             broadcast(GRAPH_UPDATED)
         return result
     finally:
@@ -367,7 +381,8 @@ async def fill_pending_graph(subject: str = Query(..., description="课名，如
 
 
 @router.get("/knowledge/node/{node_id}")
-async def get_node_detail(node_id: str, user_id: int = Depends(get_current_user)):
+async def get_node_detail(node_id: str,
+                          user_id: LibraryContext = Depends(require_library_access("read"))):
     """返回单个节点的完整信息，包括 MD 文件内容、前置/关联节点，以及小节元数据。
 
     小节化（内容层，见 docs/知识图谱/知识图谱_节点小节化_设计与实现方案.md §3）：
@@ -379,7 +394,8 @@ async def get_node_detail(node_id: str, user_id: int = Depends(get_current_user)
     `sections=[]`、`content` 仍返回单文件全文。小节化节点没有概述主文件（D1），
     故其 `content` 为空串。
     """
-    kg = KnowledgeGraph(user_id=user_id)
+    ctx = unwrap_library_ctx(user_id)
+    kg = _open_kg(ctx)
     try:
         node = kg.get_node(node_id)
         if node is None:
@@ -443,7 +459,7 @@ async def get_node_detail(node_id: str, user_id: int = Depends(get_current_user)
 
 @router.get("/knowledge/node/{node_id}/section/{section_id}")
 async def get_node_section(node_id: str, section_id: str,
-                           user_id: int = Depends(get_current_user)):
+                           user_id: LibraryContext = Depends(require_library_access("read"))):
     """读取节点下**单个小节**的正文（小节化节点专用）。
 
     小节不进图谱结构，只是节点文件夹里的平行 MD + manifest 路由（见设计 §3）——
@@ -451,7 +467,8 @@ async def get_node_section(node_id: str, section_id: str,
 
     返回：`{"id","title","kind","status","content"}`；节点或小节不存在 → 404。
     """
-    kg = KnowledgeGraph(user_id=user_id)
+    ctx = unwrap_library_ctx(user_id)
+    kg = _open_kg(ctx)
     try:
         if kg.get_node(node_id) is None:
             raise HTTPException(status_code=404, detail=f"节点不存在：{node_id}")
@@ -473,7 +490,7 @@ async def get_node_section(node_id: str, section_id: str,
 @router.put("/knowledge/node/{node_id}/section/{section_id}")
 async def update_node_section(node_id: str, section_id: str,
                               req: SectionContentUpdate,
-                              user_id: int = Depends(get_current_user)):
+                              user_id: LibraryContext = Depends(require_library_access("write"))):
     """覆盖**单个小节**的正文（节点详情阅读器的「保存」）。
 
     为什么需要这个端点：小节化之后，一个节点的正文分散在多个平行 MD 里，没有
@@ -492,12 +509,13 @@ async def update_node_section(node_id: str, section_id: str,
     返回：`{"status","node_id","section_id","chars","total_chars"}`；
     节点/小节不存在 → 404；超长 → 400。
     """
+    ctx = unwrap_library_ctx(user_id)
     if len(req.content) > SECTION_EDIT_MAX_CHARS:
         raise HTTPException(
             status_code=400,
             detail=f"小节正文过长（{len(req.content)} 字符，上限 {SECTION_EDIT_MAX_CHARS}）",
         )
-    kg = KnowledgeGraph(user_id=user_id)
+    kg = _open_kg(ctx)
     try:
         if kg.get_node(node_id) is None:
             raise HTTPException(status_code=404, detail=f"节点不存在：{node_id}")
@@ -508,7 +526,7 @@ async def update_node_section(node_id: str, section_id: str,
 
         # 正文变了 → 该节点的检索索引必须跟上（写路径只登记 dirty，flush 由调用方做）
         from app.core.rag.node_indexer import flush
-        await flush(user_id, kg)
+        await flush(ctx.owner_id, kg)
 
         broadcast(GRAPH_UPDATED)
         total = len(req.content)
@@ -526,7 +544,7 @@ async def update_node_section(node_id: str, section_id: str,
 @router.post("/knowledge/node/{node_id}/sections/generate")
 async def generate_node_sections(node_id: str,
                                  req: GenerateSectionsRequest | None = Body(default=None),
-                                 user_id: int = Depends(get_current_user)):
+                                 user_id: LibraryContext = Depends(require_library_access("write"))):
     """触发节点**小节化生成管线**（阶段①规划 + 阶段②逐节成文，见设计 §6）。
 
     请求体可选：`{"force": true}` 覆盖已生成的小节重新生成；缺省 / 空体 = false。
@@ -539,12 +557,13 @@ async def generate_node_sections(node_id: str,
     小节不进图谱结构、不影响图渲染；仅阶段①回写 `nodes.summary` 会让地图标签变新鲜，
     故成功后发一次 `graph_updated`（保守口径，与 `fill_pending_graph` 一致）。
     """
-    kg = KnowledgeGraph(user_id=user_id)
+    ctx = unwrap_library_ctx(user_id)
+    kg = _open_kg(ctx)
     try:
         if kg.get_node(node_id) is None:
             raise HTTPException(status_code=404, detail=f"节点不存在：{node_id}")
         from app.core.kb.section_generator import SectionGenerator  # 延迟导入：避免拖慢 API 启动
-        result = await SectionGenerator(user_id).generate(
+        result = await SectionGenerator(ctx.owner_id).generate(
             kg, node_id, force=bool(req.force) if req else False)
         if result.get("status") == "ok" and result.get("created"):
             broadcast(GRAPH_UPDATED)
@@ -554,7 +573,8 @@ async def generate_node_sections(node_id: str,
 
 
 @router.get("/knowledge/source/{doc_id}/nodes")
-async def get_nodes_by_source(doc_id: int, user_id: int = Depends(get_current_user)):
+async def get_nodes_by_source(doc_id: int,
+                              user_id: LibraryContext = Depends(require_library_access("read"))):
     """反查「这份资料产出了/影响了哪些节点」（右键知识库文件 → 在图谱中显示的数据源）。
 
     数据来源 = `doc_node_marks`（GQ-19 的 doc→node 账本，带 `(user_id, doc_id)` 索引）——
@@ -571,7 +591,8 @@ async def get_nodes_by_source(doc_id: int, user_id: int = Depends(get_current_us
     `subjects` 按节点出现顺序去重 —— 一份资料可能横跨多学科，而图谱一次只渲染一个学科，
     调用方据此决定跳到哪个（前端取命中最多的那个）。
     """
-    kg = KnowledgeGraph(user_id=user_id)
+    ctx = unwrap_library_ctx(user_id)
+    kg = _open_kg(ctx)
     try:
         nodes: list[dict] = []
         subjects: list[str] = []
@@ -591,7 +612,7 @@ async def get_nodes_by_source(doc_id: int, user_id: int = Depends(get_current_us
 
 @router.get("/knowledge/node/{node_id}/video-sources")
 async def get_node_video_sources(node_id: str,
-                                 user_id: int = Depends(get_current_user)):
+                                 user_id: LibraryContext = Depends(require_library_access("read"))):
     """反查「哪些视频讲到这个知识点」（节点详情 → 视频出处，只读、零副作用）。
 
     数据来源 = `lecture_segments WHERE node_id = ?`（每用户 kb.db）join `lectures`
@@ -606,12 +627,23 @@ async def get_node_video_sources(node_id: str,
     返回: `{"sources": [{doc_id, doc_name, locator, t_label, t_url, title}]}`，
     按（资料, 时间）升序；`t_url` 在视频没有 URL 时是空串。
     """
+    ctx = unwrap_library_ctx(user_id)
+    if ctx.library_id is not None:
+        kg = _open_kg(ctx)
+        try:
+            if kg.get_node(node_id) is None:
+                return {"sources": []}
+        finally:
+            kg.close()
     sources: list[dict] = []
     try:
-        store = kb_manager.store(user_id)
+        store = kb_manager.store(ctx.owner_id)
         for seg in store.find_segments_by_node(node_id):
             lecture = store.get_lecture(seg["doc_id"]) or {}
-            doc_node = store.get_node(seg["doc_id"]) or {}
+            doc_node = store.get_node(seg["doc_id"], library_id=ctx.library_id)
+            if ctx.library_id is not None and doc_node is None:
+                continue
+            doc_node = doc_node or {}
             start = float(seg["t_start"] or 0)
             url = lecture.get("url") or ""
             sources.append({
@@ -623,14 +655,14 @@ async def get_node_video_sources(node_id: str,
                 "title": seg.get("title") or "",
             })
     except Exception as e:                     # noqa: BLE001 —— 只读端点降级成空列表
-        logger.warning("视频出处反查失败 node=%s user=%s: %s", node_id, user_id, e)
+        logger.warning("视频出处反查失败 node=%s user=%s: %s", node_id, ctx.owner_id, e)
         return {"sources": []}
     return {"sources": sources}
 
 
 @router.post("/knowledge/node/{node_id}/section/{section_id}/quiz")
 async def generate_section_quiz(node_id: str, section_id: str,
-                                user_id: int = Depends(get_current_user)):
+                                user_id: LibraryContext = Depends(require_library_access("write"))):
     """针对某个**小节**出一道题（后台生成，几秒后推 `quiz_ready`）。
 
     与对话内出题共用 `chat_quiz` 的同一去重位（`_INFLIGHT` 是 per-user 的），
@@ -642,7 +674,8 @@ async def generate_section_quiz(node_id: str, section_id: str,
 
     返回：`{"status","node_id","section_id"}`；节点/小节不存在 → 404，已在出题 → 409。
     """
-    kg = KnowledgeGraph(user_id=user_id)
+    ctx = unwrap_library_ctx(user_id)
+    kg = _open_kg(ctx)
     try:
         if kg.get_node(node_id) is None:
             raise HTTPException(status_code=404, detail=f"节点不存在：{node_id}")
@@ -653,7 +686,14 @@ async def generate_section_quiz(node_id: str, section_id: str,
         kg.close()
 
     from app.core.quiz.chat_quiz import start_background_generation  # 延迟导入：避免拖慢启动
-    if not start_background_generation(user_id, node_id=node_id, section_id=section_id):
+    started = (
+        start_background_generation(
+            ctx.owner_id, node_id=node_id, section_id=section_id, library_id=ctx.library_id
+        )
+        if ctx.library_id is not None
+        else start_background_generation(ctx.owner_id, node_id=node_id, section_id=section_id)
+    )
+    if not started:
         raise HTTPException(status_code=409, detail="已有一道题在生成中，请稍后再试")
     return {"status": "ok", "node_id": node_id, "section_id": section_id}
 
@@ -661,7 +701,7 @@ async def generate_section_quiz(node_id: str, section_id: str,
 @router.put("/knowledge/node/{node_id}/section/{section_id}/learn")
 async def update_section_learn(node_id: str, section_id: str,
                                req: SectionLearnRequest,
-                               user_id: int = Depends(get_current_user)):
+                               user_id: LibraryContext = Depends(require_library_access("study"))):
     """标记某小节的**学习状态**（已懂 / 不懂 / 已读完 / 出题通过）。
 
     三层含义严格分开（见 `KnowledgeGraph` 里 LEARN_MARK_* 的注释）：
@@ -679,9 +719,10 @@ async def update_section_learn(node_id: str, section_id: str,
     返回：`{"section_id", "learn", "mastery", "progress"}`；
     节点/小节不存在 → 404；`mark` 非法 → 400。
     """
+    ctx = unwrap_library_ctx(user_id)
     if req.mark is not None and req.mark not in LEARN_MARKS:
         raise HTTPException(status_code=400, detail=f"非法的小节学习标记：{req.mark}")
-    kg = KnowledgeGraph(user_id=user_id)
+    kg = _open_kg(ctx)
     try:
         if kg.get_node(node_id) is None:
             raise HTTPException(status_code=404, detail=f"节点不存在：{node_id}")
@@ -713,7 +754,7 @@ async def update_section_learn(node_id: str, section_id: str,
 
 @router.delete("/knowledge/node/{node_id}/section/{section_id}")
 async def delete_node_section(node_id: str, section_id: str,
-                              user_id: int = Depends(get_current_user)):
+                              user_id: LibraryContext = Depends(require_library_access("write"))):
     """删除节点下的**单个小节**（删该节 MD + manifest 条目）。
 
     **不删节点本体**：小节只是节点文件夹里的平行 MD，图谱里的节点与边一概不动。
@@ -721,8 +762,11 @@ async def delete_node_section(node_id: str, section_id: str,
 
     返回：`{"deleted": true}`；节点或小节不存在 → 404。
     """
-    kg = KnowledgeGraph(user_id=user_id)
+    ctx = unwrap_library_ctx(user_id)
+    kg = _open_kg(ctx)
     try:
+        if kg.get_node(node_id) is None:
+            raise HTTPException(status_code=404, detail=f"节点不存在：{node_id}")
         # delete_section 返回 bool：无 manifest / 无此节 → False（口径见 KnowledgeGraph）
         if not kg.delete_section(node_id, section_id):
             raise HTTPException(status_code=404, detail=f"小节不存在：{section_id}")
@@ -732,7 +776,8 @@ async def delete_node_section(node_id: str, section_id: str,
 
 
 @router.get("/knowledge/node/{node_id}/quizzes")
-async def get_node_quizzes(node_id: str, user_id: int = Depends(get_current_user)):
+async def get_node_quizzes(node_id: str,
+                           user_id: LibraryContext = Depends(require_library_access("read"))):
     """列出该节点关联的**试题链接**（节点小节化侧边栏数据源）。
 
     数据来源两处拼装（`questions.knowledge_point` 存的就是图谱**节点 id**，
@@ -747,7 +792,8 @@ async def get_node_quizzes(node_id: str, user_id: int = Depends(get_current_user
     **降级铁律**：题库不可用 / 查询异常一律返回 `quizzes: []` 并 `log_error` ——
     侧边栏只是节点详情页的一块附属信息，绝不能因为题库故障把详情页打挂。
     """
-    kg = KnowledgeGraph(user_id=user_id)
+    ctx = unwrap_library_ctx(user_id)
+    kg = _open_kg(ctx)
     try:
         if kg.get_node(node_id) is None:
             raise HTTPException(status_code=404, detail=f"节点不存在：{node_id}")
@@ -761,22 +807,25 @@ async def get_node_quizzes(node_id: str, user_id: int = Depends(get_current_user
 
         quizzes: list[dict] = []
         try:
-            store = quiz_manager._get_store(user_id)
-            try:
-                wrong_ids = store.wrong_question_ids()
-            except Exception as we:
-                # 新增的附属查询失败不能打挂整块试题列表（降级铁律）
-                log_error(ErrorCode.QUIZ_LIST_FAILED, detail=str(we),
-                          context={"user_id": user_id, "node_id": node_id,
-                                   "op": "wrong_ids"}, exception=we)
+            store = quiz_manager._get_store(ctx.owner_id)
+            if ctx.role == "owner":
+                try:
+                    wrong_ids = store.wrong_question_ids()
+                except Exception as we:
+                    # 新增的附属查询失败不能打挂整块试题列表（降级铁律）
+                    log_error(ErrorCode.QUIZ_LIST_FAILED, detail=str(we),
+                              context={"user_id": ctx.owner_id, "node_id": node_id,
+                                       "op": "wrong_ids"}, exception=we)
+                    wrong_ids = set()
+            else:
                 wrong_ids = set()
-            for q in store.list_by_knowledge_point(node_id):
+            for q in store.list_by_knowledge_point(node_id, library_id=ctx.library_id):
                 q["section_id"] = section_of.get(str(q.get("id")), "")
                 q["wrong"] = int(q["id"]) in wrong_ids
                 quizzes.append(q)
         except Exception as e:
             log_error(ErrorCode.QUIZ_LIST_FAILED, detail=str(e),
-                      context={"user_id": user_id, "node_id": node_id}, exception=e)
+                      context={"user_id": ctx.owner_id, "node_id": node_id}, exception=e)
 
         return {"node_id": node_id, "quizzes": quizzes}
     finally:
@@ -808,6 +857,7 @@ async def _create_node_via_pipeline(kg: KnowledgeGraph, data: dict) -> tuple[str
         "name": data["name"],
         "file": f"nodes/{data['id']}.md",
         "tags": data.get("tags", []),
+        "subject": data.get("subject", ""),
         "board": data.get("board", ""),
         "summary": data.get("summary", ""),
         "mastery": data.get("mastery", 0),
@@ -834,7 +884,8 @@ async def _create_node_via_pipeline(kg: KnowledgeGraph, data: dict) -> tuple[str
 
 
 @router.post("/knowledge/node")
-async def create_node(data: dict = Body(...), user_id: int = Depends(get_current_user)):
+async def create_node(data: dict = Body(...),
+                      user_id: LibraryContext = Depends(require_library_access("write"))):
     """
     创建新节点及 MD 文件
 
@@ -852,7 +903,14 @@ async def create_node(data: dict = Body(...), user_id: int = Depends(get_current
     注意：使用 dict + Body(...) 而非 Pydantic 模型，因为需要兼容 AI function calling
     传来的额外字段（id, from_nodes 等），这些字段不固定。
     """
-    kg = KnowledgeGraph(user_id=user_id)
+    ctx = unwrap_library_ctx(user_id)
+    if ctx.role != "owner" and data.get("mastery") not in (None, 0):
+        detail = log_error(
+            ErrorCode.LIB_STUDY_REQUIRES_FORK,
+            context={"library_id": ctx.library_id, "actor_id": ctx.actor_id, "role": ctx.role},
+        )
+        raise HTTPException(status_code=403, detail=detail)
+    kg = _open_kg(ctx)
     try:
         # 未给 ID 时自动生成；缺 name 时走 KeyError → 400。
         _, node_data = await _create_node_via_pipeline(kg, data)
@@ -867,14 +925,22 @@ async def create_node(data: dict = Body(...), user_id: int = Depends(get_current
 
 
 @router.put("/knowledge/node/{node_id}")
-async def update_node(node_id: str, data: dict = Body(...), user_id: int = Depends(get_current_user)):
+async def update_node(node_id: str, data: dict = Body(...),
+                      user_id: LibraryContext = Depends(require_library_access("write"))):
     """
     更新节点信息或 MD 文件内容
 
     可同时更新节点元数据（name, mastery, etc.）和 MD 内容。
     兼容 AI function calling 的 update_node_content 调用。
     """
-    kg = KnowledgeGraph(user_id=user_id)
+    ctx = unwrap_library_ctx(user_id)
+    if "mastery" in data and ctx.role != "owner":
+        detail = log_error(
+            ErrorCode.LIB_STUDY_REQUIRES_FORK,
+            context={"library_id": ctx.library_id, "actor_id": ctx.actor_id, "role": ctx.role},
+        )
+        raise HTTPException(status_code=403, detail=detail)
+    kg = _open_kg(ctx)
     try:
         node = kg.get_node(node_id)
         if node is None:
@@ -899,7 +965,7 @@ async def update_node(node_id: str, data: dict = Body(...), user_id: int = Depen
             )
             # P0-1 改正文即重索引：否则按需检索里一直是旧正文
             from app.core.rag.node_indexer import flush
-            await flush(user_id, kg)
+            await flush(ctx.owner_id, kg)
 
         broadcast(GRAPH_UPDATED)
         return {"status": "ok"}
@@ -909,19 +975,22 @@ async def update_node(node_id: str, data: dict = Body(...), user_id: int = Depen
 
 @router.put("/knowledge/node/{node_id}/info")
 async def update_node_info(node_id: str, request: UpdateNodeInfoRequest,
-                           user_id: int = Depends(get_current_user)):
+                           user_id: LibraryContext = Depends(require_library_access("write"))):
     """
     更新节点的名称和标签（不改变 MD 内容）
 
     请求体: {"name": "新名称", "tags": ["新标签1", "新标签2"]}
     至少提供 name 或 tags 之一。
     """
+    ctx = unwrap_library_ctx(user_id)
     data = request.model_dump(exclude_none=True)
     if not data:
         raise HTTPException(status_code=400, detail="至少需要提供 name 或 tags")
 
-    kg = KnowledgeGraph(user_id=user_id)
+    kg = _open_kg(ctx)
     try:
+        if kg.get_node(node_id) is None:
+            raise HTTPException(status_code=404, detail=f"节点不存在：{node_id}")
         kg.update_node_info(node_id, data)
         broadcast(GRAPH_UPDATED)
         return {"status": "ok", "node_id": node_id, "updated": list(data.keys())}
@@ -932,13 +1001,15 @@ async def update_node_info(node_id: str, request: UpdateNodeInfoRequest,
 
 
 @router.delete("/knowledge/node/{node_id}")
-async def delete_node(node_id: str, user_id: int = Depends(get_current_user)):
+async def delete_node(node_id: str,
+                      user_id: LibraryContext = Depends(require_library_access("write"))):
     """
     删除节点：移除节点、删除 MD 文件、移除所有关联边
 
     返回: {"deleted": true, "removed_edges": 3}
     """
-    kg = KnowledgeGraph(user_id=user_id)
+    ctx = unwrap_library_ctx(user_id)
+    kg = _open_kg(ctx)
     try:
         removed_edges = kg.remove_node(node_id)   # 含 RAG 索引清理（收口在 kg 层）
         broadcast(GRAPH_UPDATED)
@@ -954,14 +1025,16 @@ async def delete_node(node_id: str, user_id: int = Depends(get_current_user)):
 # ════════════════════════
 
 @router.post("/knowledge/edge")
-async def create_edge(data: dict = Body(...), user_id: int = Depends(get_current_user)):
+async def create_edge(data: dict = Body(...),
+                      user_id: LibraryContext = Depends(require_library_access("write"))):
     """
     创建关联边
 
     请求体: {"from": "节点A", "to": "节点B", "relation": "prerequisite", "label": "说明"}
     重复创建相同的 from+to+relation 边会返回 409。
     """
-    kg = KnowledgeGraph(user_id=user_id)
+    ctx = unwrap_library_ctx(user_id)
+    kg = _open_kg(ctx)
     try:
         kg.add_edge(data)
         broadcast(GRAPH_UPDATED)
@@ -978,7 +1051,7 @@ async def create_edge(data: dict = Body(...), user_id: int = Depends(get_current
 
 @router.put("/knowledge/edge/{edge_id}")
 async def update_edge(edge_id: int, request: UpdateEdgeRequest,
-                      user_id: int = Depends(get_current_user)):
+                      user_id: LibraryContext = Depends(require_library_access("write"))):
     """
     更新边的 relation 和/或 label
 
@@ -987,11 +1060,12 @@ async def update_edge(edge_id: int, request: UpdateEdgeRequest,
 
     请求体: {"relation": "related", "label": "新的关系说明"}
     """
+    ctx = unwrap_library_ctx(user_id)
     data = request.model_dump(exclude_none=True)
     if not data:
         raise HTTPException(status_code=400, detail="至少需要提供 relation 或 label")
 
-    kg = KnowledgeGraph(user_id=user_id)
+    kg = _open_kg(ctx)
     try:
         kg.update_edge_by_id(edge_id, data)
         # 查询更新后的边以返回完整信息
@@ -1013,13 +1087,15 @@ async def update_edge(edge_id: int, request: UpdateEdgeRequest,
 
 
 @router.delete("/knowledge/edge/{edge_id}")
-async def delete_edge(edge_id: int, user_id: int = Depends(get_current_user)):
+async def delete_edge(edge_id: int,
+                      user_id: LibraryContext = Depends(require_library_access("write"))):
     """
     删除指定 ID 的边
 
     返回: {"deleted": true, "edge_id": 123}
     """
-    kg = KnowledgeGraph(user_id=user_id)
+    ctx = unwrap_library_ctx(user_id)
+    kg = _open_kg(ctx)
     try:
         kg.remove_edge_by_id(edge_id)
         broadcast(GRAPH_UPDATED)
@@ -1036,7 +1112,7 @@ async def delete_edge(edge_id: int, user_id: int = Depends(get_current_user)):
 
 @router.post("/knowledge/decompose")
 async def decompose_question(request: DecomposeRequest,
-                              user_id: int = Depends(get_current_user)):
+                             user_id: LibraryContext = Depends(require_library_access("write"))):
     """
     将用户问题拆解为知识点依赖树，并在图谱中创建骨架节点（无内容）。
 
@@ -1048,7 +1124,8 @@ async def decompose_question(request: DecomposeRequest,
 
     返回: DecomposeResponse（含 target, nodes, edges, created_nodes, created_edges）
     """
-    kg = KnowledgeGraph(user_id=user_id)
+    ctx = unwrap_library_ctx(user_id)
+    kg = _open_kg(ctx)
     try:
         analyzer = GraphAnalyzer(kg)
         result = await analyzer.decompose_question(request.question)
@@ -1087,7 +1164,7 @@ async def decompose_question(request: DecomposeRequest,
 @router.get("/knowledge/learning-path")
 async def get_learning_path(
     target_node_id: str = Query(None, description="可选：指定目标节点，只返回到该节点的路径"),
-    user_id: int = Depends(get_current_user),
+    user_id: LibraryContext = Depends(require_library_access("study")),
 ):
     """
     获取学习路径：对所有 prerequisite 边做拓扑排序，返回推荐学习顺序。
@@ -1097,7 +1174,8 @@ async def get_learning_path(
 
     返回: LearningPathResponse
     """
-    kg = KnowledgeGraph(user_id=user_id)
+    ctx = unwrap_library_ctx(user_id)
+    kg = _open_kg(ctx)
     try:
         result = kg.get_learning_path(target_node_id)
         return result
@@ -1110,7 +1188,7 @@ async def get_learning_path(
 @router.get("/knowledge/main-path")
 async def get_main_path(subject: str | None = Query(None, description="可选：按学科切片，与 /knowledge/graph 同一口径"),
                         board: str | None = Query(None, description="可选：按知识板块切片，需同时指定 subject"),
-                        user_id: int = Depends(get_current_user)):
+                        user_id: LibraryContext = Depends(require_library_access("study"))):
     """
     获取当前切片内的**一条主路径**（先修关系上的最长链），供图谱「学习路径」开关高亮。
 
@@ -1126,7 +1204,8 @@ async def get_main_path(subject: str | None = Query(None, description="可选：
     没有先修关系或先修成环时返回空 `path` + 可读 `reason`（不报错）：前端据此给提示，
     而不是"按了开关什么都没发生"。
     """
-    kg = KnowledgeGraph(user_id=user_id)
+    ctx = unwrap_library_ctx(user_id)
+    kg = _open_kg(ctx)
     try:
         return graph_middleware.main_path(kg, subject=subject, board=board)
     except Exception as e:
@@ -1138,7 +1217,7 @@ async def get_main_path(subject: str | None = Query(None, description="可选：
 @router.get("/knowledge/path-board")
 async def get_path_board(subject: str | None = Query(None, description="可选：按学科切片，与 /knowledge/graph 同一口径"),
                          board: str | None = Query(None, description="可选：按知识板块切片，需同时指定 subject"),
-                         user_id: int = Depends(get_current_user)):
+                         user_id: LibraryContext = Depends(require_library_access("study"))):
     """
     获取当前切片内的**分层学习看板**（前端「学习任务栏」的数据源）。
 
@@ -1154,7 +1233,8 @@ async def get_path_board(subject: str | None = Query(None, description="可选�
     状态口径 = `graph_middleware.mastery_bucket` 四档（unstarted/weak/learning/mastered）
     —— 与图谱节点配色同源，不在前端另算一套。
     """
-    kg = KnowledgeGraph(user_id=user_id)
+    ctx = unwrap_library_ctx(user_id)
+    kg = _open_kg(ctx)
     try:
         return graph_middleware.path_board(kg, subject=subject, board=board)
     except Exception as e:
@@ -1164,7 +1244,7 @@ async def get_path_board(subject: str | None = Query(None, description="可选�
 
 
 @router.get("/knowledge/next-to-learn")
-async def get_next_to_learn(user_id: int = Depends(get_current_user)):
+async def get_next_to_learn(user_id: LibraryContext = Depends(require_library_access("study"))):
     """
     获取"下一步该学什么"的推荐。
 
@@ -1174,7 +1254,8 @@ async def get_next_to_learn(user_id: int = Depends(get_current_user)):
 
     返回: NextToLearnResponse
     """
-    kg = KnowledgeGraph(user_id=user_id)
+    ctx = unwrap_library_ctx(user_id)
+    kg = _open_kg(ctx)
     try:
         result = kg.get_next_to_learn()
         if result is None:
@@ -1190,7 +1271,7 @@ async def get_next_to_learn(user_id: int = Depends(get_current_user)):
 async def search_nodes(q: str = Query("", description="按名称/摘要模糊匹配，空串 = 按学科列全部"),
                        subject: str | None = Query(None, description="可选：只在某学科内找"),
                        limit: int = Query(20, ge=1, le=100),
-                       user_id: int = Depends(get_current_user)):
+                       user_id: LibraryContext = Depends(require_library_access("read"))):
     """
     知识点选择器（对话输入框的 @ 面板）用的**轻量**检索。
 
@@ -1205,8 +1286,9 @@ async def search_nodes(q: str = Query("", description="按名称/摘要模糊匹
     （先推他没掌握的，参考系契约 I2：「当前应学的」优先）。纯内存匹配当且仅当
     用户的知识点规模在千级以内 —— 超过就该上索引，目前最大的图也就百余节点。
     """
+    ctx = unwrap_library_ctx(user_id)
     kw = (q or "").strip().lower()
-    kg = KnowledgeGraph(user_id=user_id)
+    kg = _open_kg(ctx)
     try:
         items = []
         for node in (kg.get_nodes_by_subject(subject) if subject else kg.nodes):
@@ -1247,7 +1329,7 @@ async def search_nodes(q: str = Query("", description="按名称/摘要模糊匹
 
 @router.get("/knowledge/stats")
 async def get_stats(subject: str | None = Query(None, description="可选：只统计指定学科，如'数据结构'"),
-                    user_id: int = Depends(get_current_user)):
+                    user_id: LibraryContext = Depends(require_library_access("study"))):
     """学科分量聚合（学科侧栏 / 跨学科汇总行数据源，单一数据源 = 图谱 mastery）。
 
     不建独立进度表：
@@ -1255,7 +1337,8 @@ async def get_stats(subject: str | None = Query(None, description="可选：只�
         - by_subject:  按学科分组（subject=None 时返回；含「未分类」合成项）
     2026-11-15 撤「学习进度」仪表盘整页后，薄弱点 Top3 / 下一步推荐不再由此返回。
     """
-    kg = KnowledgeGraph(user_id=user_id)
+    ctx = unwrap_library_ctx(user_id)
+    kg = _open_kg(ctx)
     try:
         return graph_middleware.compute_stats(kg, subject=subject or None)
     except Exception as e:
@@ -1270,7 +1353,7 @@ async def get_stats(subject: str | None = Query(None, description="可选：只�
 
 @router.get("/knowledge/export")
 async def export_knowledge(subject: str | None = Query(None, description="可选：只导出指定学科"),
-                           user_id: int = Depends(get_current_user)):
+                           user_id: LibraryContext = Depends(require_library_access("read"))):
     """
     导出知识图谱为合并的 Markdown 文件（供前端下载）。
 
@@ -1283,7 +1366,8 @@ async def export_knowledge(subject: str | None = Query(None, description="可选
       ## 依赖关系
       A → B (前置)
     """
-    kg = KnowledgeGraph(user_id=user_id)
+    ctx = unwrap_library_ctx(user_id)
+    kg = _open_kg(ctx)
     try:
         nodes = kg.nodes
         edges = kg.edges
@@ -1354,7 +1438,7 @@ async def export_knowledge(subject: str | None = Query(None, description="可选
 
 @router.post("/knowledge/prerequisite/infer")
 async def infer_prerequisites_api(payload: dict = Body(...),
-                                  user_id: int = Depends(get_current_user)):
+                                  user_id: LibraryContext = Depends(require_library_access("write"))):
     """
     推断学科内的先修关系（算法与准则说明见 core/prerequisite.py）。
 
@@ -1372,11 +1456,12 @@ async def infer_prerequisites_api(payload: dict = Body(...),
         {subject, node_count, candidate_count, candidates: [{from, to, from_name,
          to_name, score, votes}], applied?}
     """
+    ctx = unwrap_library_ctx(user_id)
     subject = (payload.get("subject") or "").strip()
     if not subject:
         raise HTTPException(status_code=400, detail="缺少 subject 参数")
 
-    kg = KnowledgeGraph(user_id=user_id)
+    kg = _open_kg(ctx)
     try:
         nodes = kg.get_nodes_by_subject(subject)
         if len(nodes) < 2:
