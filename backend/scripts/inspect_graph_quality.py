@@ -110,6 +110,11 @@ def load_doc_node_marks(db_path: Path) -> list[dict] | None:
     return _read_rows(db_path, "SELECT * FROM doc_node_marks")
 
 
+def load_libraries(db_path: Path) -> list[dict] | None:
+    """读 `libraries` 表（library-core 知识库实体）；老库缺表返回 None。"""
+    return _read_rows(db_path, "SELECT * FROM libraries")
+
+
 def support_counts(nodes: list[dict]) -> dict[str, int]:
     """支撑度（GQ-21）：一个节点被几份资料覆盖 = `nodes.sources` JSON 数组长度。
 
@@ -297,9 +302,9 @@ def dupe_groups(nodes: list[dict]) -> list[dict]:
         key = normalize_node_name(n.get("name", ""))
         if not key:
             continue
-        buckets[(n.get("user_id"), key, subject_of(n))].append(n)
+        buckets[(n.get("user_id"), n.get("library_id") or "", key, subject_of(n))].append(n)
     groups = [
-        {"user_id": k[0], "key": k[1], "subject": k[2], "nodes": v}
+        {"user_id": k[0], "library_id": k[1], "key": k[2], "subject": k[3], "nodes": v}
         for k, v in buckets.items() if len(v) > 1
     ]
     groups.sort(key=lambda g: (-len(g["nodes"]), str(g["user_id"])))
@@ -315,7 +320,7 @@ def fuzzy_pairs(nodes: list[dict], ratio: float = FUZZY_RATIO) -> list[tuple[dic
     for n in nodes:
         key = normalize_node_name(n.get("name", ""))
         if key:
-            by_bucket[(n.get("user_id"), subject_of(n))].append((key, n))
+            by_bucket[(n.get("user_id"), n.get("library_id") or "", subject_of(n))].append((key, n))
 
     pairs = []
     for items in by_bucket.values():
@@ -393,7 +398,8 @@ def connected_components(nodes: list[dict], edges: list[dict]) -> int:
 
 
 def audit(nodes: list[dict], edges: list[dict], nodes_dir: Path,
-          doc_marks: list[dict] | None = None) -> dict:
+          doc_marks: list[dict] | None = None,
+          libraries: list[dict] | None = None) -> dict:
     """体检指标（nodes/edges 已按需过滤）。
 
     doc_marks: `load_doc_node_marks()` 的结果（GQ-21 对齐率数据源）；None 视为「未就绪」。
@@ -459,6 +465,14 @@ def audit(nodes: list[dict], edges: list[dict], nodes_dir: Path,
         "align_docs": align["docs"],
         # 节点小节化（2026-09-27）：文件夹 + manifest.json + 平行小节 MD
         "sections": section_metrics(nodes, nodes_dir),
+        # 知识库归属（library-core，2026-12-13）
+        "library_available": any("library_id" in n for n in nodes),
+        "library_assigned": sum(1 for n in nodes if (n.get("library_id") or "").strip()),
+        "library_count": len(libraries) if libraries is not None else None,
+        "public_library_count": (
+            sum(1 for lib in libraries if lib.get("visibility") == "public")
+            if libraries is not None else None
+        ),
     }
 
 
@@ -551,6 +565,13 @@ def print_report(title: str, m: dict) -> None:
     print(f"  冗余率：疑似同义对 {len(m['fuzzy'])} 对（L2 字符串口径代理；"
           f"语义同义对交给 GQ-17 --consolidate 归拢）")
 
+    if m.get("library_available") or m.get("library_count") is not None:
+        print("\n── 知识库实体（library-core）──")
+        if m.get("library_count") is not None:
+            print(f"  库总数 {m['library_count']}（其中公开 {m['public_library_count']}）")
+        if m.get("library_available"):
+            print(f"  已归库节点 {m['library_assigned']} / {n}（{_pct_str(m['library_assigned'], n)}）")
+
 
 # ════════════════════════════════════════════
 #  合并（GQ-4，只有 --apply 才动数据）
@@ -593,7 +614,12 @@ def merge_dupes(db_path: Path, plan: list[dict], action: str = "同名合并") -
     stats = {"merged": 0, "edges_moved": 0, "edges_dropped": 0, "content_appended": 0,
              "aliases_moved": 0, "mastery_raised": 0, "mastery_events_dropped": 0}
     for item in plan:
-        kg = KnowledgeGraph(user_id=item["user_id"], data_dir=db_path.parent)
+        lib_id = item["keep"].get("library_id")
+        kg = KnowledgeGraph(
+            user_id=item["user_id"],
+            data_dir=db_path.parent,
+            library_id=lib_id if lib_id is not None else None,
+        )
         try:
             keep_id = item["keep"]["id"]
             keep_body = node_body(db_path.parent / "nodes", item["user_id"], keep_id)
@@ -782,11 +808,19 @@ def run_consolidate(args, nodes: list[dict], edges: list[dict],
         print(f"\n✗ 归拢范围内节点不足（uid{args.user}｜{subject or '全部学科'}：{len(pool)} 个）")
         return
 
+    by_lib: dict[str, list[dict]] = defaultdict(list)
+    for n in pool:
+        by_lib[n.get("library_id") or ""].append(n)
+
     print(f"\n── 语义归拢（GQ-17）{'执行' if args.apply else '预览，不改数据'} ──")
     print(f"  范围：uid{args.user}｜{subject or '全部学科'}｜{len(pool)} 个节点"
-          f"（LLM 概念族判定，{CONSOLIDATE_BATCH_SIZE} 个/批）")
-    plan = asyncio.run(llm_consolidate_plan(pool, subject or "该学科", nodes_dir,
-                                            user_id=args.user))
+          f"（按 library_id 分库，LLM 概念族判定，{CONSOLIDATE_BATCH_SIZE} 个/批）")
+    plan: list[dict] = []
+    for lib_nodes in by_lib.values():
+        if len(lib_nodes) >= 2:
+            plan.extend(asyncio.run(llm_consolidate_plan(
+                lib_nodes, subject or "该学科", nodes_dir, user_id=args.user
+            )))
     if not plan:
         print("  ✓ 未发现可归拢的概念族（或 LLM 判定失败）")
         return
@@ -915,6 +949,9 @@ def main() -> None:
         edges = [e for e in edges if e["from_node"] in ids and e["to_node"] in ids]
 
     doc_marks = load_doc_node_marks(db_path)     # GQ-21：表未就绪返回 None（降级）
+    libraries = load_libraries(db_path)
+    if libraries is not None and args.user is not None:
+        libraries = [lib for lib in libraries if lib.get("user_id") == args.user]
 
     if args.index_coverage:                      # P2-1：只看索引覆盖率（只读）
         from app.core.storage import rag_dir     # 取径唯一声明处（含 DATA_ROOT / 旧路径回退）
@@ -927,7 +964,7 @@ def main() -> None:
         print_index_coverage(rows)
         return
 
-    metrics = audit(nodes, edges, nodes_dir, doc_marks)
+    metrics = audit(nodes, edges, nodes_dir, doc_marks, libraries=libraries)
     title = "全库" if args.user is None else f"user {args.user}"
     print_report(title, metrics)
 
