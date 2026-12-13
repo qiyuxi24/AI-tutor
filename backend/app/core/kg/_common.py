@@ -13,6 +13,18 @@ from typing import Optional
 logger = logging.getLogger("ai-tutor")
 
 
+class VersionConflictError(RuntimeError):
+    """节点乐观并发版本冲突（expected_version != 当前 nodes.version）。"""
+
+    def __init__(self, node_id: str, expected_version: int, current_version: int):
+        self.node_id = node_id
+        self.expected_version = int(expected_version)
+        self.current_version = int(current_version)
+        super().__init__(
+            f"节点 {node_id} 版本冲突：期望 {self.expected_version}，当前 {self.current_version}"
+        )
+
+
 def mark_node_dirty(user_id: int, node_id: str) -> None:
     """把节点登记进 RAG 增量索引队列（唯一收口 = `core/rag/node_indexer`）。
 
@@ -296,6 +308,7 @@ def render_node_markdown(name: str, summary: str, content: str,
 
 __all__ = [
     "logger",
+    "VersionConflictError",
     "mark_node_dirty",
     "ORIGIN_NOTES",
     "ORIGIN_DEFAULT",

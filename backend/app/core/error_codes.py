@@ -130,6 +130,10 @@ class ErrorCode:
     LIB_DELETE_LAST_DENIED  = ("E-LIB-005", "至少保留一个知识库，无法删除最后一个库")
     LIB_INVALID_OPERATION   = ("E-LIB-006", "无效的知识库操作")
     LIB_FORK_FAILED         = ("E-LIB-007", "知识库 Fork 失败，请稍后重试")
+    LIB_NODE_LOCKED         = ("E-LIB-008", "该知识点正在被其他协作者编辑，请稍后再试")
+    LIB_VERSION_CONFLICT    = ("E-LIB-009", "知识点已被他人更新，请刷新获取最新版本后再保存")
+    LIB_INVITE_INVALID      = ("E-LIB-010", "邀请码无效、已过期或使用次数已满")
+    LIB_MEMBER_NOT_FOUND    = ("E-LIB-011", "协作成员不存在")
 
     # ── 通用/系统层 (E-SYS) ──
     # 仅保留纯系统级错误（文件 I/O、未知异常等）

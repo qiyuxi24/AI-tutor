@@ -1,6 +1,7 @@
 """原 `core/knowledge_graph.py` 的 _MasteryMixin 分域（逐字搬运，行为不变）。"""
 import json
 from datetime import datetime
+from typing import Optional
 
 from ._common import *  # noqa: F401,F403
 
@@ -8,7 +9,10 @@ from ._common import *  # noqa: F401,F403
 class _MasteryMixin:
     def update_node_info(self, node_id: str, data: dict, caller: str = "human", *,
                          mastery_reason: str = "manual",
-                         mastery_evidence: str = "") -> None:
+                         mastery_evidence: str = "",
+                         actor_id: Optional[int] = None,
+                         expected_version: Optional[int] = None,
+                         bump_version: bool = True) -> int:
         """
         更新节点的基本信息（name, tags, mastery 等），不改变 MD 内容
 
@@ -28,16 +32,16 @@ class _MasteryMixin:
             mastery_reason: 仅当本次真的改了 `mastery` 时生效，写入事件的 reason
                 （quiz_correct=判分答对 / self_report=学生自述硬证据 / manual=人工或前端）
             mastery_evidence: 证据引用（如 `question:12`），空串表示无外部凭证
+            actor_id: 实际操作者用户 ID（用于 updated_by 署名）
+            expected_version: 可选乐观并发版本号，不匹配抛 VersionConflictError
+            bump_version: True 时同一事务递增 version += 1
 
         异常:
             ValueError: 节点不存在
             PermissionError: AI 试图修改人类创建的节点
+            VersionConflictError: expected_version 不匹配
         """
         self._guard_human_content(caller, node_id)
-
-        node = self.get_node(node_id)
-        if node is None:
-            raise ValueError(f"节点不存在：{node_id}")
 
         # 动态构建 UPDATE，只改传入的字段
         allowed_fields = {
@@ -49,44 +53,62 @@ class _MasteryMixin:
             if key in data:
                 updates[key] = data[key]
 
-        if not updates:
-            return
-
-        # 掌握度是否真的变了（事件只记"变更"，不记重复赋同值）。
-        # 非法值（如字符串）沿用既有行为原样写库，只是不记事件 —— 不新引入失败路径。
-        event: tuple[int, int] | None = None
-        if "mastery" in updates:
-            try:
-                before = int(node.get("mastery") or 0)
-                after = int(updates["mastery"])
-            except (TypeError, ValueError):
-                pass  # 值不可解析：照旧写库，跳过记账
-            else:
-                if after != before:
-                    event = (before, after)
-
-
-        # 改名检测（KG-D3 补洞）：新名非空且与旧名不同 → 旧名要登记为别名（见 docstring）。
         name_changed = False
-        old_name = str(node.get("name") or "").strip()
-        if "name" in updates and old_name:
-            new_name = str(updates["name"] or "").strip()
-            name_changed = bool(new_name) and new_name != old_name
+        old_name = ""
+        with self._write_txn():
+            if self.library_id is not None:
+                row = self._conn.execute(
+                    "SELECT name, mastery, version FROM nodes"
+                    " WHERE id = ? AND user_id = ? AND library_id = ?",
+                    (node_id, self.user_id, self.library_id),
+                ).fetchone()
+            else:
+                row = self._conn.execute(
+                    "SELECT name, mastery, version FROM nodes WHERE id = ? AND user_id = ?",
+                    (node_id, self.user_id),
+                ).fetchone()
+            if row is None:
+                raise ValueError(f"节点不存在：{node_id}")
 
-        # tags 需要 JSON 序列化
-        if "tags" in updates:
-            updates["tags"] = json.dumps(updates["tags"], ensure_ascii=False)
+            current_ver = int(row["version"] or 1)
+            if expected_version is not None and current_ver != int(expected_version):
+                raise VersionConflictError(node_id, int(expected_version), current_ver)
 
-        # 任何字段变更都刷新 updated_at（不是调用方可传字段，故不放进 allowed_fields）
-        updates["updated_at"] = datetime.now().isoformat()
+            if not updates:
+                return current_ver
 
-        set_clause = ", ".join(f"{k} = ?" for k in updates)
-        values = list(updates.values()) + [node_id, self.user_id]
+            # 掌握度是否真的变了（事件只记"变更"，不记重复赋同值）。
+            # 非法值（如字符串）沿用既有行为原样写库，只是不记事件 —— 不新引入失败路径。
+            event: tuple[int, int] | None = None
+            if "mastery" in updates:
+                try:
+                    before = int(row["mastery"] or 0)
+                    after = int(updates["mastery"])
+                except (TypeError, ValueError):
+                    pass  # 值不可解析：照旧写库，跳过记账
+                else:
+                    if after != before:
+                        event = (before, after)
 
-        with self._conn:
-            self._conn.execute(
-                f"UPDATE nodes SET {set_clause} WHERE id = ? AND user_id = ?",
-                values
+            # 改名检测（KG-D3 补洞）：新名非空且与旧名不同 → 旧名要登记为别名（见 docstring）。
+            old_name = str(row["name"] or "").strip()
+            if "name" in updates and old_name:
+                new_name = str(updates["name"] or "").strip()
+                name_changed = bool(new_name) and new_name != old_name
+
+            # tags 需要 JSON 序列化
+            if "tags" in updates:
+                updates["tags"] = json.dumps(updates["tags"], ensure_ascii=False)
+
+            # 任何字段变更都刷新 updated_at（不是调用方可传字段，故不放进 allowed_fields）
+            updates["updated_at"] = datetime.now().isoformat()
+
+            new_ver = self._cas_bump_node_in_txn(
+                node_id,
+                expected_version=expected_version,
+                actor_id=actor_id,
+                bump_version=bump_version,
+                extra_sets=updates,
             )
             # 与节点更新同一事务：不会出现"事件写了但 mastery 没改"的不一致
             if event:
@@ -102,6 +124,7 @@ class _MasteryMixin:
                     f"改名：旧名 {old_name!r} 已属其他节点，未改指（节点 {node_id}）"
                 )
         self._invalidate_cache()
+        return new_ver
 
     def add_mastery(self, node_id: str, delta: int, *, caller: str = "human",
                     reason: str = "manual", evidence: str = "",

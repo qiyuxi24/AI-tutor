@@ -116,13 +116,21 @@ class LibraryStore:
         return conn
 
     def _ensure_schema(self, conn: sqlite3.Connection) -> None:
-        """若目标库尚未建 libraries 表，复用 KnowledgeGraph 的唯一建表入口。"""
-        row = conn.execute(
-            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'libraries'"
-        ).fetchone()
-        if row is not None:
-            return
-        # 首次在空库调用 LibraryStore 时确保 users/nodes/libraries 等表齐全
+        """若目标库尚未建齐知识库与协作表（libraries / library_invites / node_locks），复用 KnowledgeGraph 建表入口。"""
+        tables = {
+            r[0]
+            for r in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'"
+                " AND name IN ('libraries', 'library_invites', 'node_locks')"
+            ).fetchall()
+        }
+        if len(tables) == 3:
+            node_cols = {
+                r[1] for r in conn.execute("PRAGMA table_info(nodes)").fetchall()
+            }
+            if {"version", "created_by", "updated_by"} <= node_cols:
+                return
+        # 首次在空库或老库调用 LibraryStore 时确保全部表与迁移列齐全
         kg = KnowledgeGraph(user_id=0, data_dir=self.knowledge_dir)
         kg.close()
 
@@ -787,7 +795,13 @@ class LibraryStore:
                         raise DeleteLastLibraryError("至少保留一个知识库，无法删除最后一个库")
 
                     was_default = bool(row["is_default"])
-                    # 先原子吊销所有协作者行，防止清理介质期间 editor 并发写入孤儿数据
+                    # 先原子吊销所有协作者、邀请码与节点锁，防止清理介质期间 editor 并发写入孤儿数据
+                    conn.execute(
+                        "DELETE FROM node_locks WHERE library_id = ?", (library_id,)
+                    )
+                    conn.execute(
+                        "DELETE FROM library_invites WHERE library_id = ?", (library_id,)
+                    )
                     conn.execute(
                         "DELETE FROM library_members WHERE library_id = ?", (library_id,)
                     )

@@ -30,6 +30,7 @@
 LLM 调用边界（AGENTS.md §2）：一次性文本/JSON 走 `core/llm.call_llm`，本模块不自打 httpx。
 """
 import asyncio
+import inspect
 import logging
 import re
 from difflib import SequenceMatcher
@@ -152,6 +153,13 @@ def _name_overlap(a: str, b: str) -> float:
 
     ga, gb = grams(a), grams(b)
     return 0.0 if not ga or not gb else len(ga & gb) / len(ga | gb)
+
+
+def _supports_kw(fn, name: str) -> bool:
+    try:
+        return name in inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
 
 
 def _drop_duplicate_sections(sections: list[dict], existing_titles: list[str],
@@ -478,7 +486,12 @@ class SectionGenerator:
         new_summary = str(plan.get("summary") or "").strip()
         if new_summary and new_summary != summary:
             try:
-                kg.update_node_info(node_id, {"summary": new_summary, "added_by": "ai"})
+                if _supports_kw(kg.update_node_info, "bump_version"):
+                    kg.update_node_info(
+                        node_id, {"summary": new_summary, "added_by": "ai"}, bump_version=False
+                    )
+                else:
+                    kg.update_node_info(node_id, {"summary": new_summary, "added_by": "ai"})
             except Exception as e:                       # noqa: BLE001 —— 降级语义：不抛
                 logger.warning(f"回写节点 {node_id} 摘要失败（不影响小节生成）：{e}")
 
@@ -497,13 +510,23 @@ class SectionGenerator:
             # 逐节挑来源：阶段① 标注的编号对应材料才是"本节的来源"（标不出 → 全集）
             picked = _select_materials(sec.get("source_refs"), materials)
             # 直接甩材料：KnowledgeGraph 侧用 normalize_source_entry 收口（去 text、补时间戳）
-            sid = kg.create_section(node_id, store_title, kind, "", brief=brief,
-                                    sources=picked)
+            if _supports_kw(kg.create_section, "bump_version"):
+                sid = kg.create_section(
+                    node_id, store_title, kind, "", brief=brief,
+                    sources=picked, bump_version=False,
+                )
+            else:
+                sid = kg.create_section(
+                    node_id, store_title, kind, "", brief=brief, sources=picked
+                )
             content = await self._write_section(
                 name, subject, title, brief, summary, _materials_text(picked), related,
                 instruction)
             if content is not None and len(content.strip()) >= SECTION_MIN_CONTENT_CHARS:
-                kg.write_section(node_id, sid, content)
+                if _supports_kw(kg.write_section, "bump_version"):
+                    kg.write_section(node_id, sid, content, bump_version=False)
+                else:
+                    kg.write_section(node_id, sid, content)
                 created.append({"id": sid, "title": store_title, "kind": kind})
             else:
                 n = len(content.strip()) if content else 0

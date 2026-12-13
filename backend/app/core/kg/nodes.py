@@ -266,7 +266,7 @@ class _NodesMixin:
                 return candidate
             counter += 1
 
-    def add_node(self, node_data: dict) -> None:
+    def add_node(self, node_data: dict, *, actor_id: Optional[int] = None) -> None:
         """
         添加新节点到数据库
 
@@ -298,13 +298,33 @@ class _NodesMixin:
             if raw_lib is not None
             else (self.library_id or "")
         )
+        creator = (
+            actor_id
+            if actor_id is not None
+            else (
+                node_data.get("created_by")
+                if node_data.get("created_by") is not None
+                else self.user_id
+            )
+        )
+        updater = (
+            actor_id
+            if actor_id is not None
+            else (
+                node_data.get("updated_by")
+                if node_data.get("updated_by") is not None
+                else creator
+            )
+        )
+        version = int(node_data.get("version") or 1)
 
         with self._conn:
             self._conn.execute("""
                 INSERT INTO nodes (id, name, file_path, tags, subject, board, summary, mastery,
                                    added_by, created_at, updated_at,
-                                   confidence, content_status, source_ref, user_id, library_id)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                   confidence, content_status, source_ref, user_id, library_id,
+                                   version, created_by, updated_by)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """, (
                 node_id,
                 node_data.get("name", ""),
@@ -322,12 +342,16 @@ class _NodesMixin:
                 node_data.get("source_ref", ""),
                 self.user_id,
                 library_id,
+                version,
+                creator,
+                updater,
             ))
         self._invalidate_cache()
 
     def create_node_with_content(self, node_data: dict, content: str = "",
                                  origin: str = ORIGIN_DEFAULT,
-                                 content_status: Optional[str] = None) -> str:
+                                 content_status: Optional[str] = None,
+                                 *, actor_id: Optional[int] = None) -> str:
         """
         建节点 + 写节点 MD 文件（原子操作：调用方不再自己 open() 文件，也不自带模板）。
 
@@ -354,6 +378,11 @@ class _NodesMixin:
         """
         name = (node_data.get("name") or "").strip()
         content = (content or "").strip()
+        effective_actor = (
+            actor_id
+            if actor_id is not None
+            else (node_data.get("updated_by") if node_data.get("updated_by") is not None else node_data.get("created_by"))
+        )
         existing = self.find_node_by_name(name, self.node_subject(node_data)) if name else None
         if existing is not None:
             node_id = existing["id"]
@@ -361,14 +390,14 @@ class _NodesMixin:
             self.register_alias(name, node_id, source="merge")
             # 并轨不碰 content_status：已有节点是 skeleton 还是 filled 由它自己决定
             # （补了正文时 _merge_content_into → update_node_content 会把它转 filled）
-            self._merge_content_into(node_id, content)
+            self._merge_content_into(node_id, content, actor_id=effective_actor)
             return node_id
 
         if content_status is None:
             content_status = CONTENT_STATUS_FILLED if content else CONTENT_STATUS_SKELETON
         # add_node 从 node_data 读填充状态（不改调用方传入的 dict）
         node_data = {**node_data, "content_status": content_status}
-        self.add_node(node_data)  # 先写库：ID 冲突在此抛出，不会留下孤儿 MD
+        self.add_node(node_data, actor_id=effective_actor)  # 先写库：ID 冲突在此抛出，不会留下孤儿 MD
         node_id = node_data["id"]
         # KG-D3：新节点把「自名」登记为别名（幂等），让别名表成为完整索引
         self.register_alias(name, node_id, source="ai")
@@ -387,7 +416,9 @@ class _NodesMixin:
         mark_node_dirty(self.user_id, node_id)
         return node_id
 
-    def _merge_content_into(self, node_id: str, content: str) -> bool:
+    def _merge_content_into(
+        self, node_id: str, content: str, *, actor_id: Optional[int] = None
+    ) -> bool:
         """同名并轨：把正文/摘要并入已有节点（已包含则不重复追加），返回是否写入。
 
         幂等是必要的：同一本书重跑一遍，同一段正文不能叠两遍（节点 MD 会线性膨胀）。
@@ -400,7 +431,9 @@ class _NodesMixin:
         if content in md_path.read_text(encoding="utf-8"):
             return False
         try:
-            self.update_node_content(node_id, content, mode="append", caller="ai")
+            self.update_node_content(
+                node_id, content, mode="append", caller="ai", actor_id=actor_id
+            )
         except PermissionError:
             return False
         return True
@@ -442,13 +475,20 @@ class _NodesMixin:
             except Exception as e:  # noqa: BLE001
                 logger.warning(f"清理 RAG 索引失败（节点 {node_id}）: {e}")
 
-    def remove_node(self, node_id: str, caller: str = "human") -> int:
+    def remove_node(
+        self,
+        node_id: str,
+        caller: str = "human",
+        *,
+        expected_version: Optional[int] = None,
+    ) -> int:
         """
         删除节点及其 MD 文件，外键级联自动删除关联边；并清掉题库里以它为知识点的题
 
         参数:
             node_id: 要删除的节点 ID
             caller:  调用方标识（"human" 或 "ai"），用于权限检查
+            expected_version: 可选乐观并发版本号，不匹配抛 VersionConflictError
 
         返回:
             被级联删除的边数量
@@ -456,18 +496,41 @@ class _NodesMixin:
         异常:
             ValueError: 节点不存在
             PermissionError: AI 试图删除人类创建的节点
+            VersionConflictError: expected_version 不匹配
         """
         self._guard_human_content(caller, node_id)
 
-        node = self.get_node(node_id)
-        if node is None:
-            raise ValueError(f"节点不存在：{node_id}")
+        with self._write_txn():
+            current_ver = self._select_node_version_in_txn(node_id)
+            if expected_version is not None and current_ver != int(expected_version):
+                raise VersionConflictError(node_id, int(expected_version), current_ver)
 
-        # 统计关联边数（外键删除前，仅当前用户）
-        edge_count = self._conn.execute(
-            "SELECT COUNT(*) FROM edges WHERE (from_node = ? OR to_node = ?) AND user_id = ?",
-            (node_id, node_id, self.user_id)
-        ).fetchone()[0]
+            # 统计关联边数（外键删除前，仅当前用户）
+            edge_count = self._conn.execute(
+                "SELECT COUNT(*) FROM edges WHERE (from_node = ? OR to_node = ?) AND user_id = ?",
+                (node_id, node_id, self.user_id)
+            ).fetchone()[0]
+
+            # 删除节点（外键 CASCADE 自动删边 / 别名 / 节点锁）
+            where_parts = ["id = ?", "user_id = ?"]
+            where_params: list = [node_id, self.user_id]
+            if self.library_id is not None:
+                where_parts.append("library_id = ?")
+                where_params.append(self.library_id)
+            if expected_version is not None:
+                where_parts.append("COALESCE(version, 1) = ?")
+                where_params.append(int(expected_version))
+            cur = self._conn.execute(
+                f"DELETE FROM nodes WHERE {' AND '.join(where_parts)}",
+                where_params,
+            )
+            if cur.rowcount == 0:
+                latest = self._select_node_version_in_txn(node_id)
+                raise VersionConflictError(
+                    node_id,
+                    int(expected_version) if expected_version is not None else current_ver,
+                    latest,
+                )
 
         # 删除 MD 文件（老节点：单文件）；小节化节点：整删同名文件夹（manifest + 各节 MD）
         md_path = self.nodes_dir / f"{node_id}.md"
@@ -476,13 +539,6 @@ class _NodesMixin:
         node_dir = self.nodes_dir / node_id
         if node_dir.is_dir():
             shutil.rmtree(node_dir, ignore_errors=True)
-
-        # 删除节点（外键 CASCADE 自动删边）
-        with self._conn:
-            self._conn.execute(
-                "DELETE FROM nodes WHERE id = ? AND user_id = ?",
-                (node_id, self.user_id)
-            )
 
         self._invalidate_cache()
         self.invalidate_content_cache(node_id)

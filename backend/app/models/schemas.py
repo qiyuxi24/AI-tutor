@@ -61,6 +61,7 @@ class UpdateNodeInfoRequest(BaseModel):
     """更新节点基本信息的请求体（不涉及 MD 内容）"""
     name: Optional[str] = None          # 新名称
     tags: Optional[List[str]] = None    # 新标签列表
+    expected_version: Optional[int] = None  # 可选乐观并发版本号
 
 
 class UpdateNodeContentRequest(BaseModel):

@@ -45,7 +45,10 @@ class _SchemaMixin:
                     source_ref      TEXT DEFAULT '',
                     sources         TEXT DEFAULT '[]',
                     user_id         INTEGER REFERENCES users(id),
-                    library_id      TEXT NOT NULL DEFAULT ''
+                    library_id      TEXT NOT NULL DEFAULT '',
+                    version         INTEGER NOT NULL DEFAULT 1,
+                    created_by      INTEGER REFERENCES users(id) ON DELETE SET NULL,
+                    updated_by      INTEGER REFERENCES users(id) ON DELETE SET NULL
                 )
             """)
 
@@ -177,6 +180,36 @@ class _SchemaMixin:
                     PRIMARY KEY (library_id, user_id)
                 )
             """)
+            # 10b. 知识库邀请码与节点编辑锁（collab-locks-lineage，2026-12-14）：
+            # 过期/租约 SQL 比较统一使用 UTC Unix epoch 秒数 `expires_at_ts REAL`，
+            # ISO8601 字符串仅用于展示；`user_id` 列命名确保命中 backend-admin 删号清理。
+            self._conn.execute("""
+                CREATE TABLE IF NOT EXISTS library_invites (
+                    code          TEXT PRIMARY KEY,
+                    library_id    TEXT NOT NULL REFERENCES libraries(id) ON DELETE CASCADE,
+                    user_id       INTEGER NOT NULL REFERENCES users(id),
+                    role          TEXT NOT NULL DEFAULT 'viewer',
+                    max_uses      INTEGER NOT NULL DEFAULT 1,
+                    used_count    INTEGER NOT NULL DEFAULT 0,
+                    expires_at    TEXT,
+                    expires_at_ts REAL,
+                    revoked_at    TEXT,
+                    created_at    TEXT NOT NULL
+                )
+            """)
+            self._conn.execute("""
+                CREATE TABLE IF NOT EXISTS node_locks (
+                    node_id       TEXT PRIMARY KEY REFERENCES nodes(id) ON DELETE CASCADE,
+                    library_id    TEXT NOT NULL REFERENCES libraries(id) ON DELETE CASCADE,
+                    user_id       INTEGER NOT NULL REFERENCES users(id),
+                    holder_name   TEXT NOT NULL DEFAULT '',
+                    section_id    TEXT NOT NULL DEFAULT '',
+                    lock_token    TEXT NOT NULL DEFAULT '',
+                    acquired_at   TEXT NOT NULL,
+                    expires_at    TEXT NOT NULL,
+                    expires_at_ts REAL NOT NULL
+                )
+            """)
 
         # 11. 自动迁移：给旧表补缺失列与索引（subject/board/user_id/library_id/node_aliases PK 等）
         self._auto_migrate()
@@ -247,6 +280,33 @@ class _SchemaMixin:
                 self._conn.execute(
                     "ALTER TABLE nodes ADD COLUMN library_id TEXT NOT NULL DEFAULT ''"
                 )
+        if "version" not in node_cols:
+            # 节点乐观并发版本号（collab-locks-lineage）：老行一次性回填 version = 1
+            with self._conn:
+                self._conn.execute(
+                    "ALTER TABLE nodes ADD COLUMN version INTEGER NOT NULL DEFAULT 1"
+                )
+                self._conn.execute("UPDATE nodes SET version = 1 WHERE version IS NULL")
+        if "created_by" not in node_cols:
+            # 节点创建者署名（collab-locks-lineage）：老行一次性回填为 user_id（仅当 users 中存在该 id，避免老测试库无 users 行触发 FK 失败）
+            with self._conn:
+                self._conn.execute(
+                    "ALTER TABLE nodes ADD COLUMN created_by INTEGER REFERENCES users(id) ON DELETE SET NULL"
+                )
+                self._conn.execute(
+                    "UPDATE nodes SET created_by = user_id"
+                    " WHERE created_by IS NULL AND user_id IN (SELECT id FROM users)"
+                )
+        if "updated_by" not in node_cols:
+            # 节点最后修改者署名（collab-locks-lineage）：老行一次性回填为 user_id
+            with self._conn:
+                self._conn.execute(
+                    "ALTER TABLE nodes ADD COLUMN updated_by INTEGER REFERENCES users(id) ON DELETE SET NULL"
+                )
+                self._conn.execute(
+                    "UPDATE nodes SET updated_by = user_id"
+                    " WHERE updated_by IS NULL AND user_id IN (SELECT id FROM users)"
+                )
 
         # 难度 / 预估时长已从节点模型下线（2026-09-27，前后端均不再使用）。
         # `CREATE TABLE IF NOT EXISTS` 不会给老库删列，只能在这里补 DROP（需 SQLite ≥ 3.35）；
@@ -311,6 +371,15 @@ class _SchemaMixin:
             )
             self._conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_library_members_user ON library_members(user_id)"
+            )
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_library_invites_lib ON library_invites(library_id)"
+            )
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_node_locks_lib ON node_locks(library_id)"
+            )
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_node_locks_user ON node_locks(user_id)"
             )
 
         edge_cols = [r[1] for r in self._conn.execute("PRAGMA table_info(edges)").fetchall()]

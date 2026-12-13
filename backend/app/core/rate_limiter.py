@@ -96,3 +96,5 @@ LoginRateLimiter = RateLimiter
 login_rate_limiter = LoginRateLimiter(max_requests=5, window_seconds=60)
 chat_rate_limiter = RateLimiter(max_requests=20, window_seconds=60)
 fork_rate_limiter = RateLimiter(max_requests=5, window_seconds=60)
+invite_accept_rate_limiter = RateLimiter(max_requests=10, window_seconds=300)
+member_invite_rate_limiter = RateLimiter(max_requests=20, window_seconds=60)

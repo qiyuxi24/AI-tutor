@@ -3,6 +3,7 @@ import json
 import sqlite3
 import threading
 from contextlib import contextmanager
+from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
@@ -10,6 +11,20 @@ from app.core import storage
 
 from ._common import *  # noqa: F401,F403
 from ._common import _parse_sources
+
+_MANIFEST_LOCKS_GUARD = threading.Lock()
+_MANIFEST_LOCKS: dict[tuple[str, int, str], threading.RLock] = {}
+
+
+def _node_manifest_lock(db_path: Path, user_id: int, node_id: str) -> threading.RLock:
+    """进程级按 `(db_path, owner_id, node_id)` 的可重入互斥锁，消除跨请求并发写同一 manifest.json 的竞态。"""
+    key = (str(Path(db_path).resolve()), int(user_id), str(node_id))
+    with _MANIFEST_LOCKS_GUARD:
+        lock = _MANIFEST_LOCKS.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _MANIFEST_LOCKS[key] = lock
+        return lock
 
 
 class _KGBase:
@@ -36,11 +51,9 @@ class _KGBase:
         self._edge_cache: Optional[list[dict]] = None
         self._content_cache: dict[str, str] = {}  # node_id → MD 文件内容预览
 
-        # 小节 manifest 的读改写锁（设计 §5 并发防护）：单 uvicorn worker 下，
-        # 同一实例内的多协程并发写同一节点是唯一的风险窗口 —— 实例内锁足够；
-        # 跨实例/跨进程不做锁，靠 manifest 文件级原子写兜底"最后写赢"。
-        # ponytail: 实例级锁，若将来真出现跨进程并发写再由文件锁处理。
-        self._manifest_lock = threading.Lock()
+        # 小节 manifest 的读改写锁已升级为进程级按 `(db_path, owner_id, node_id)` 的可重入锁
+        # （见 `_node_manifest_lock` 与 `_manifest_lock_for`）；保留属性仅兼容历史测试引用。
+        self._manifest_lock = threading.RLock()
 
         # 连接数据库并建表
         # timeout/busy_timeout：多端同时写同一库时**等写锁**而不是立刻抛
@@ -69,6 +82,95 @@ class _KGBase:
             raise
         else:
             self._conn.commit()
+
+    def _manifest_lock_for(self, node_id: str) -> threading.RLock:
+        """获取指定节点的进程级 manifest 互斥锁。"""
+        return _node_manifest_lock(self.db_path, self.user_id, node_id)
+
+    def _select_node_version_in_txn(self, node_id: str) -> int:
+        """在活跃写事务内读取当前节点版本（受 library_id 约束），不存在抛 ValueError。"""
+        if self.library_id is not None:
+            row = self._conn.execute(
+                "SELECT version FROM nodes WHERE id = ? AND user_id = ? AND library_id = ?",
+                (node_id, self.user_id, self.library_id),
+            ).fetchone()
+        else:
+            row = self._conn.execute(
+                "SELECT version FROM nodes WHERE id = ? AND user_id = ?",
+                (node_id, self.user_id),
+            ).fetchone()
+        if row is None:
+            raise ValueError(f"节点不存在：{node_id}")
+        return int(row["version"] or 1)
+
+    def _cas_bump_node_in_txn(
+        self,
+        node_id: str,
+        *,
+        expected_version: Optional[int] = None,
+        actor_id: Optional[int] = None,
+        bump_version: bool = True,
+        extra_sets: Optional[dict] = None,
+    ) -> int:
+        """在已开启的 `_write_txn()` 内执行乐观并发 CAS 更新并返回更新后版本号。"""
+        current_ver = self._select_node_version_in_txn(node_id)
+        if expected_version is not None and current_ver != int(expected_version):
+            raise VersionConflictError(node_id, int(expected_version), current_ver)
+
+        sets: list[str] = []
+        params: list = []
+        for k, v in (extra_sets or {}).items():
+            sets.append(f"{k} = ?")
+            params.append(v)
+        if not extra_sets or "updated_at" not in extra_sets:
+            sets.append("updated_at = ?")
+            params.append(datetime.now().isoformat())
+        effective_actor = actor_id if actor_id is not None else self.user_id
+        if actor_id is not None or bump_version:
+            sets.append("updated_by = ?")
+            params.append(effective_actor)
+        if bump_version:
+            sets.append("version = COALESCE(version, 1) + 1")
+
+        where_parts = ["id = ?", "user_id = ?"]
+        where_params: list = [node_id, self.user_id]
+        if self.library_id is not None:
+            where_parts.append("library_id = ?")
+            where_params.append(self.library_id)
+        if expected_version is not None:
+            where_parts.append("COALESCE(version, 1) = ?")
+            where_params.append(int(expected_version))
+
+        cur = self._conn.execute(
+            f"UPDATE nodes SET {', '.join(sets)} WHERE {' AND '.join(where_parts)}",
+            (*params, *where_params),
+        )
+        if cur.rowcount == 0:
+            latest = self._select_node_version_in_txn(node_id)
+            raise VersionConflictError(
+                node_id,
+                int(expected_version) if expected_version is not None else current_ver,
+                latest,
+            )
+        return current_ver + 1 if bump_version else current_ver
+
+    def bump_node_version(
+        self,
+        node_id: str,
+        *,
+        actor_id: Optional[int] = None,
+        expected_version: Optional[int] = None,
+    ) -> int:
+        """单独执行一次节点版本递增与 updated_by 署名（如小节批量生成完成后收口）。"""
+        with self._write_txn():
+            new_ver = self._cas_bump_node_in_txn(
+                node_id,
+                expected_version=expected_version,
+                actor_id=actor_id,
+                bump_version=True,
+            )
+        self._invalidate_cache()
+        return new_ver
 
     def _invalidate_cache(self) -> None:
         """写操作后清空缓存"""

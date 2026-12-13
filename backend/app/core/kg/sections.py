@@ -190,7 +190,10 @@ class _SectionsMixin:
 
     def create_section(self, node_id: str, title: str, kind: str = "custom",
                        content: str = "", brief: str = "", origin: str = "section_gen",
-                       sources: list[dict] | None = None) -> str:
+                       sources: list[dict] | None = None, *,
+                       actor_id: Optional[int] = None,
+                       expected_version: Optional[int] = None,
+                       bump_version: bool = True) -> str:
         """建一个小节条目并分配 `section_id`（`s01`/`s02`…，现有最大编号 +1），返回它。
 
         参数:
@@ -203,6 +206,9 @@ class _SectionsMixin:
             origin:  产出方（默认 `section_gen`）
             sources: 本节的资料来源（GQ-18 同款五键 `{doc_id, doc_name, section, chunk_id, extracted_at}`）；
                      与 `nodes.sources` 的差别是**粒度到节**、且是**本次生成时的快照**，不入库、随小节走
+            actor_id: 实际操作者用户 ID
+            expected_version: 可选乐观并发版本号
+            bump_version: True 时同一事务递增 nodes.version
         返回:
             新小节的 `section_id`
         副作用:
@@ -213,7 +219,7 @@ class _SectionsMixin:
         if node is None:
             raise ValueError(f"节点不存在：{node_id}")
 
-        with self._manifest_lock:
+        with self._manifest_lock_for(node_id):
             manifest = self.read_manifest(node_id) or self._new_manifest(node_id, node)
             section_id = self._next_section_id(manifest.get("sections") or [])
             filename = section_filename(section_id, title)
@@ -235,36 +241,61 @@ class _SectionsMixin:
                 "created_at": now,
                 "updated_at": now,
             })
-            # 先落小节文件、再写 manifest：manifest 宁可缺一行，也不指向不存在的文件
-            target = self.nodes_dir / node_id
-            target.mkdir(parents=True, exist_ok=True)
-            (target / filename).write_text(content or "", encoding="utf-8")
-            self._write_manifest(node_id, manifest)
+            with self._write_txn():
+                if bump_version or expected_version is not None or actor_id is not None:
+                    self._cas_bump_node_in_txn(
+                        node_id,
+                        expected_version=expected_version,
+                        actor_id=actor_id,
+                        bump_version=bump_version,
+                    )
+                # 先落小节文件、再写 manifest：manifest 宁可缺一行，也不指向不存在的文件
+                target = self.nodes_dir / node_id
+                target.mkdir(parents=True, exist_ok=True)
+                (target / filename).write_text(content or "", encoding="utf-8")
+                self._write_manifest(node_id, manifest)
         self.invalidate_content_cache(node_id)
+        self._invalidate_cache()
         # P0-1 创建即入索引：带正文的小节（小节化节点的正文就在这里）
         if (content or "").strip():
             mark_node_dirty(self.user_id, node_id)
         return section_id
 
-    def write_section(self, node_id: str, section_id: str, content: str) -> None:
-        """写单个小节正文，并把它标为 `filled`、刷新 `updated_at`。
+    def write_section(self, node_id: str, section_id: str, content: str, *,
+                      actor_id: Optional[int] = None,
+                      expected_version: Optional[int] = None,
+                      bump_version: bool = True) -> int:
+        """写单个小节正文，并把它标为 `filled`、刷新 `updated_at` 与节点乐观版本。
 
         异常:
             ValueError: 无 manifest 或该 `section_id` 不存在
+            VersionConflictError: expected_version 不匹配
         """
-        with self._manifest_lock:
+        new_ver = 1
+        with self._manifest_lock_for(node_id):
             manifest = self.read_manifest(node_id)
             entry = self._find_section(manifest, section_id)
             if entry is None:
                 raise ValueError(f"小节不存在：{node_id}/{section_id}")
-            (self.nodes_dir / node_id / str(entry["file"])).write_text(content or "", encoding="utf-8")
-            entry["status"] = SECTION_STATUS_FILLED
-            entry["updated_at"] = datetime.now().isoformat()
-            self._write_manifest(node_id, manifest)
+            with self._write_txn():
+                new_ver = self._cas_bump_node_in_txn(
+                    node_id,
+                    expected_version=expected_version,
+                    actor_id=actor_id,
+                    bump_version=bump_version,
+                )
+                (self.nodes_dir / node_id / str(entry["file"])).write_text(
+                    content or "", encoding="utf-8"
+                )
+                entry["status"] = SECTION_STATUS_FILLED
+                entry["updated_at"] = datetime.now().isoformat()
+                self._write_manifest(node_id, manifest)
         self.invalidate_content_cache(node_id)
+        self._invalidate_cache()
         # P0-1 小节正文变更 → 该节点需重索引
         if (content or "").strip():
             mark_node_dirty(self.user_id, node_id)
+        return new_ver
 
     def set_section_status(self, node_id: str, section_id: str, status: str) -> None:
         """置小节状态（生成管线用 `failed` 标记单节失败，便于单独重试）。
@@ -272,7 +303,7 @@ class _SectionsMixin:
         异常:
             ValueError: 无 manifest 或该 `section_id` 不存在
         """
-        with self._manifest_lock:
+        with self._manifest_lock_for(node_id):
             manifest = self.read_manifest(node_id)
             entry = self._find_section(manifest, section_id)
             if entry is None:
@@ -311,7 +342,7 @@ class _SectionsMixin:
             raise ValueError(f"非法的小节学习标记：{mark}")
         if mark_by is not None and mark_by not in LEARN_MARK_BYS:
             raise ValueError(f"非法的小节标记来源：{mark_by}")
-        with self._manifest_lock:
+        with self._manifest_lock_for(node_id):
             manifest = self.read_manifest(node_id)
             entry = self._find_section(manifest, section_id)
             if entry is None:
@@ -384,22 +415,34 @@ class _SectionsMixin:
         ).fetchone()
         return dict(row) if row else None
 
-    def delete_section(self, node_id: str, section_id: str) -> bool:
-        """删小节：删 manifest 条目 + 删对应 MD 文件。返回是否真删掉。
+    def delete_section(self, node_id: str, section_id: str, *,
+                       actor_id: Optional[int] = None,
+                       expected_version: Optional[int] = None,
+                       bump_version: bool = True) -> bool:
+        """删小节：删 manifest 条目 + 删对应 MD 文件，并更新节点乐观版本。返回是否真删掉。
 
         无 manifest / 无此节 → False。仅清本小节，不动节点本体与其他节。
         """
-        with self._manifest_lock:
+        with self._manifest_lock_for(node_id):
             manifest = self.read_manifest(node_id)
             entry = self._find_section(manifest, section_id)
             if entry is None:
                 return False
-            manifest["sections"].remove(entry)
-            path = self.nodes_dir / node_id / str(entry.get("file") or "")
-            if path.is_file():
-                path.unlink()
-            self._write_manifest(node_id, manifest)
+            with self._write_txn():
+                self._cas_bump_node_in_txn(
+                    node_id,
+                    expected_version=expected_version,
+                    actor_id=actor_id,
+                    bump_version=bump_version,
+                )
+                manifest["sections"].remove(entry)
+                path = self.nodes_dir / node_id / str(entry.get("file") or "")
+                # 先原子落盘新 manifest 再删旧文件，避免写 manifest 失败留下悬空引用
+                self._write_manifest(node_id, manifest)
+                if path.is_file():
+                    path.unlink()
         self.invalidate_content_cache(node_id)
+        self._invalidate_cache()
         # 删了正文 → 该节点需重索引（否则旧全文仍留在 BM25/向量索引里被 S6 注入）
         mark_node_dirty(self.user_id, node_id)
         return True
@@ -413,7 +456,7 @@ class _SectionsMixin:
 
         无 manifest / 无小节 → 0（不改任何文件）。
         """
-        with self._manifest_lock:
+        with self._manifest_lock_for(node_id):
             manifest = self.read_manifest(node_id)
             sections = list(manifest.get("sections") or []) if manifest else []
             if not sections:
@@ -445,7 +488,7 @@ class _SectionsMixin:
         node = self.get_node(node_id)
         if node is None:
             raise ValueError(f"节点不存在：{node_id}")
-        with self._manifest_lock:
+        with self._manifest_lock_for(node_id):
             manifest = self.read_manifest(node_id) or self._new_manifest(node_id, node)
             manifest.setdefault("quizzes", []).append({
                 "id": quiz_id,
