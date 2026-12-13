@@ -79,7 +79,8 @@ class _FakeClient:
 
 @pytest.fixture
 def offline_http(monkeypatch):
-    """让 fetch_webpage 拿到固定页面（不碰真网）"""
+    """让 fetch_webpage 拿到固定页面（不碰真网，含跳过真实 DNS 的 SSRF 校验）"""
+    monkeypatch.setattr(fw, "is_blocked_url", lambda url: None)
     monkeypatch.setattr(fw.httpx, "Client", _FakeClient)
 
 

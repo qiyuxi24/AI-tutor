@@ -46,6 +46,7 @@ def allow_url(monkeypatch):
     """桩掉 SSRF 校验：本组用例测取词流程，真实校验会做 DNS 解析（测试不得依赖网络）。"""
     from app.core import net_guard
     monkeypatch.setattr(net_guard, "is_blocked_url", lambda url: None)
+    monkeypatch.setattr(video_import, "is_blocked_url", lambda url: None)
 
 
 @pytest.fixture()
