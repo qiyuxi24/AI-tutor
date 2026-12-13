@@ -433,11 +433,12 @@ async def _generate_quiz_by_blueprint(*, user_id: int, subject: str,
 
 
 async def _search_materials(user_id: int, subject: str,
-                            node_id: Optional[int], top_k: int = 8) -> list[str]:
+                            node_id: Optional[int], top_k: int = 8,
+                            library_id: Optional[str] = None) -> list[str]:
     """
     从上传的教材知识库检索出题依据片段（混合检索向量+BM25）。
 
-    node_id 指定文件/文件夹 → 限定该范围；None → 检索全部上传文档。
+    node_id 指定文件/文件夹 → 限定该范围；None → 检索全部上传文档（传入 library_id 时限定该库）。
     指定的文件夹里没有文件 → 返回空（不退回"全库检索"：出题依据混进选区外的
     资料会让题目跑偏，正是 `chat_quiz` 那条"依据必须只有节点正文"要防的同类问题）。
     返回片段 content 列表。
@@ -451,7 +452,13 @@ async def _search_materials(user_id: int, subject: str,
     try:
         node_ids = None
         if node_id is not None:
-            node_ids = kb_manager.collect_files(user_id, node_id)
+            node_ids = (
+                kb_manager.collect_files(user_id, node_id, library_id=library_id)
+                if library_id is not None
+                else kb_manager.collect_files(user_id, node_id)
+            )
+        elif library_id is not None:
+            node_ids = kb_manager.list_library_file_ids(user_id, library_id)
         results = await kb_manager.search(user_id, subject, node_ids=node_ids, top_k=top_k)
         return [r["content"] for r in results]
     except Exception as e:
@@ -610,6 +617,7 @@ async def generate_quiz(
     seed_materials: Optional[list[str]] = None,
     avoid_questions: Optional[list[str]] = None,
     blueprint=None,
+    library_id: Optional[str] = None,
 ) -> dict:
     """
     生成一份测验（分批出题 + 补题，保证数量尽量凑够）。
@@ -634,8 +642,13 @@ async def generate_quiz(
     target = max(1, int(question_count))
 
     # 1. 检索出题依据（RAG grounding）
-    materials = await _search_materials(user_id, subject, node_id,
-                                        top_k=materials_top_k)
+    if library_id is not None:
+        materials = await _search_materials(user_id, subject, node_id,
+                                            top_k=materials_top_k,
+                                            library_id=library_id)
+    else:
+        materials = await _search_materials(user_id, subject, node_id,
+                                            top_k=materials_top_k)
     if seed_materials:
         # 对话内出题：把"刚刚学的知识点正文"放在最前作为第一依据，KB 检索退为补充
         # （真机场景：学生很可能根本没上传教材，只有 AI 在对话里建的图谱节点）

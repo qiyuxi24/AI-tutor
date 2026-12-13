@@ -22,17 +22,26 @@ class _NodesMixin:
         key = normalize_node_name(alias)
         if not key:
             return False
-        owns = self._conn.execute(
-            "SELECT 1 FROM nodes WHERE id = ? AND user_id = ?", (node_id, self.user_id)
-        ).fetchone()
+        if self.library_id is not None:
+            owns = self._conn.execute(
+                "SELECT library_id FROM nodes WHERE id = ? AND user_id = ? AND library_id = ?",
+                (node_id, self.user_id, self.library_id),
+            ).fetchone()
+        else:
+            owns = self._conn.execute(
+                "SELECT library_id FROM nodes WHERE id = ? AND user_id = ?",
+                (node_id, self.user_id),
+            ).fetchone()
         if owns is None:
             return False
+        node_lib = owns["library_id"] or ""
         with self._conn:
             before = self._conn.total_changes
             self._conn.execute(
                 "INSERT OR IGNORE INTO node_aliases"
-                " (alias_key, node_id, user_id, source, created_at) VALUES (?, ?, ?, ?, ?)",
-                (key, node_id, self.user_id, source, datetime.now().isoformat()),
+                " (alias_key, node_id, user_id, library_id, source, created_at)"
+                " VALUES (?, ?, ?, ?, ?, ?)",
+                (key, node_id, self.user_id, node_lib, source, datetime.now().isoformat()),
             )
             return self._conn.total_changes > before
 
@@ -58,11 +67,13 @@ class _NodesMixin:
             raise ValueError("把别名改指自身没有意义")
         if self.get_node(from_id) is None:
             raise ValueError(f"源节点不存在或不属于当前用户：{from_id}")
-        if self.get_node(to_id) is None:
+        target_node = self.get_node(to_id)
+        if target_node is None:
             raise ValueError(f"目标节点不存在或不属于当前用户：{to_id}")
+        target_lib = target_node.get("library_id") or ""
 
         rows = self._conn.execute(
-            "SELECT alias_key, source, created_at FROM node_aliases"
+            "SELECT alias_key, library_id, source, created_at FROM node_aliases"
             " WHERE node_id = ? AND user_id = ?",
             (from_id, self.user_id),
         ).fetchall()
@@ -71,14 +82,15 @@ class _NodesMixin:
             for r in rows:
                 self._conn.execute(
                     "DELETE FROM node_aliases"
-                    " WHERE alias_key = ? AND user_id = ? AND node_id = ?",
-                    (r["alias_key"], self.user_id, from_id),
+                    " WHERE alias_key = ? AND user_id = ? AND library_id = ? AND node_id = ?",
+                    (r["alias_key"], self.user_id, r["library_id"], from_id),
                 )
                 before = self._conn.total_changes
                 self._conn.execute(
                     "INSERT OR IGNORE INTO node_aliases"
-                    " (alias_key, node_id, user_id, source, created_at) VALUES (?, ?, ?, ?, ?)",
-                    (r["alias_key"], to_id, self.user_id, r["source"], r["created_at"]),
+                    " (alias_key, node_id, user_id, library_id, source, created_at)"
+                    " VALUES (?, ?, ?, ?, ?, ?)",
+                    (r["alias_key"], to_id, self.user_id, target_lib, r["source"], r["created_at"]),
                 )
                 if self._conn.total_changes > before:
                     moved += 1
@@ -102,11 +114,18 @@ class _NodesMixin:
         if not key:
             return None
 
-        row = self._conn.execute(
-            "SELECT node_id FROM node_aliases WHERE alias_key = ? AND user_id = ?",
-            (key, self.user_id),
-        ).fetchone()
-        if row is not None:
+        if self.library_id is not None:
+            alias_rows = self._conn.execute(
+                "SELECT node_id FROM node_aliases"
+                " WHERE alias_key = ? AND user_id = ? AND library_id = ?",
+                (key, self.user_id, self.library_id),
+            ).fetchall()
+        else:
+            alias_rows = self._conn.execute(
+                "SELECT node_id FROM node_aliases WHERE alias_key = ? AND user_id = ?",
+                (key, self.user_id),
+            ).fetchall()
+        for row in alias_rows:
             aliased = self.get_node(row["node_id"])
             if aliased is not None and (
                 not subject or self.node_subject(aliased) in ("", subject)
@@ -273,13 +292,19 @@ class _NodesMixin:
             node_data.get("tags", [])
         )
         created_at = node_data.get("created_at") or datetime.now().isoformat()
+        raw_lib = node_data.get("library_id")
+        library_id = (
+            str(raw_lib).strip()
+            if raw_lib is not None
+            else (self.library_id or "")
+        )
 
         with self._conn:
             self._conn.execute("""
                 INSERT INTO nodes (id, name, file_path, tags, subject, board, summary, mastery,
                                    added_by, created_at, updated_at,
-                                   confidence, content_status, source_ref, user_id)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                   confidence, content_status, source_ref, user_id, library_id)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """, (
                 node_id,
                 node_data.get("name", ""),
@@ -296,6 +321,7 @@ class _NodesMixin:
                 node_data.get("content_status") or CONTENT_STATUS_FILLED,
                 node_data.get("source_ref", ""),
                 self.user_id,
+                library_id,
             ))
         self._invalidate_cache()
 
@@ -534,6 +560,56 @@ class _NodesMixin:
             "deleted_edges": deleted_edges,
         }
 
+    def remove_library_nodes(self, library_id: str) -> dict:
+        """删除某知识库的全部图谱节点及其关联边、别名、MD/小节文件夹、孤儿题与 RAG 索引。
+
+        与 `remove_subject` 共享同一删除收口语义（不做 human 内容护栏，依赖 foreign_keys=ON
+        级联清 edges / node_aliases / mastery_events / doc_node_marks / learning_sessions）。
+        """
+        lib = (library_id or "").strip()
+        if not lib:
+            raise ValueError("library_id 不能为空")
+
+        node_ids = [
+            r["id"]
+            for r in self._conn.execute(
+                "SELECT id FROM nodes WHERE user_id = ? AND library_id = ?",
+                (self.user_id, lib),
+            ).fetchall()
+        ]
+
+        deleted_edges = 0
+        if node_ids:
+            marks = ",".join("?" * len(node_ids))
+            deleted_edges = self._conn.execute(
+                f"SELECT COUNT(*) FROM edges WHERE user_id = ?"
+                f" AND (from_node IN ({marks}) OR to_node IN ({marks}))",
+                (self.user_id, *node_ids, *node_ids),
+            ).fetchone()[0]
+            with self._conn:
+                self._conn.execute(
+                    f"DELETE FROM nodes WHERE user_id = ? AND id IN ({marks})",
+                    (self.user_id, *node_ids),
+                )
+
+        for node_id in node_ids:
+            md_path = self.nodes_dir / f"{node_id}.md"
+            if md_path.exists():
+                md_path.unlink()
+            node_dir = self.nodes_dir / node_id
+            if node_dir.is_dir():
+                shutil.rmtree(node_dir, ignore_errors=True)
+
+        self._invalidate_cache()
+        self.invalidate_content_cache()
+        self._purge_quiz_for_nodes(node_ids)
+        self._purge_rag_index_for_nodes(node_ids)
+        return {
+            "library_id": lib,
+            "deleted_nodes": len(node_ids),
+            "deleted_edges": deleted_edges,
+        }
+
     def rename_subject(self, old_subject: str, new_subject: str) -> dict:
         """学科改名：该学科全部节点的 `subject` 列、tags 里的旧学科名一起换掉。
         **只改课名**：板块归属、掌握度、边、正文都不动。
@@ -656,15 +732,31 @@ class _NodesMixin:
         return {"subject": subj, "board": name, "moved_nodes": moved}
 
     def get_ai_suggestions(self) -> dict:
-        """返回当前用户所有 added_by == 'ai' 的节点和边"""
-        node_rows = self._conn.execute(
-            "SELECT * FROM nodes WHERE added_by = 'ai' AND user_id = ?",
-            (self.user_id,)
-        ).fetchall()
-        edge_rows = self._conn.execute(
-            "SELECT * FROM edges WHERE added_by = 'ai' AND user_id = ?",
-            (self.user_id,)
-        ).fetchall()
+        """返回当前用户（或当前知识库）所有 added_by == 'ai' 的节点和边"""
+        if self.library_id is not None:
+            node_rows = self._conn.execute(
+                "SELECT * FROM nodes WHERE added_by = 'ai' AND user_id = ? AND library_id = ?",
+                (self.user_id, self.library_id),
+            ).fetchall()
+            edge_rows = self._conn.execute(
+                """
+                SELECT e.* FROM edges e
+                JOIN nodes nf ON nf.id = e.from_node
+                JOIN nodes nt ON nt.id = e.to_node
+                WHERE e.added_by = 'ai' AND e.user_id = ?
+                  AND nf.library_id = ? AND nt.library_id = ?
+                """,
+                (self.user_id, self.library_id, self.library_id),
+            ).fetchall()
+        else:
+            node_rows = self._conn.execute(
+                "SELECT * FROM nodes WHERE added_by = 'ai' AND user_id = ?",
+                (self.user_id,),
+            ).fetchall()
+            edge_rows = self._conn.execute(
+                "SELECT * FROM edges WHERE added_by = 'ai' AND user_id = ?",
+                (self.user_id,),
+            ).fetchall()
         return {
             "nodes": [self._row_to_node_dict(r) for r in node_rows],
             "edges": [self._row_to_edge_dict(r) for r in edge_rows],
@@ -709,7 +801,7 @@ class _NodesMixin:
             else:
                 row = None
 
-            if row is None:
+            if row is None or not self._edge_in_scope(row["id"]):
                 raise ValueError(f"边不存在或不是 AI 建议：{suggestion_id}")
 
             if approved:

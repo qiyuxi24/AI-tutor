@@ -134,10 +134,16 @@ class _MasteryMixin:
         self._guard_human_content(caller, node_id)
         delta = int(delta)
         with self._write_txn():
-            row = self._conn.execute(
-                "SELECT mastery FROM nodes WHERE id = ? AND user_id = ?",
-                (node_id, self.user_id),
-            ).fetchone()
+            if self.library_id is not None:
+                row = self._conn.execute(
+                    "SELECT mastery FROM nodes WHERE id = ? AND user_id = ? AND library_id = ?",
+                    (node_id, self.user_id, self.library_id),
+                ).fetchone()
+            else:
+                row = self._conn.execute(
+                    "SELECT mastery FROM nodes WHERE id = ? AND user_id = ?",
+                    (node_id, self.user_id),
+                ).fetchone()
             if row is None:
                 raise ValueError(f"节点不存在：{node_id}")
             before = int(row["mastery"] or 0)

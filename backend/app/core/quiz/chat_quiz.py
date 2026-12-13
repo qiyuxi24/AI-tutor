@@ -185,7 +185,8 @@ def _public_question(qid: int, q: dict) -> dict:
 
 async def generate_and_publish(user_id: int, *, node_id: str,
                                section_id: str = "",
-                               count: int = CHAT_QUIZ_COUNT) -> None:
+                               count: int = CHAT_QUIZ_COUNT,
+                               library_id: str | None = None) -> None:
     """
     后台出题 → 入库 → 推 QUIZ_READY 事件。全程不抛异常（失败也推 ok=False）。
 
@@ -196,7 +197,11 @@ async def generate_and_publish(user_id: int, *, node_id: str,
     这样它既能被后台任务调用、也能被测试/脚本直接调用）。
     """
     # 后台任务必须用自己的 kg：agent_loop 结束后会关掉它那份
-    kg = KnowledgeGraph(user_id=user_id)
+    kg = (
+        KnowledgeGraph(user_id=user_id, library_id=library_id)
+        if library_id is not None
+        else KnowledgeGraph(user_id=user_id)
+    )
     try:
         node = kg.get_node(node_id)
         if node is None:
@@ -244,10 +249,12 @@ async def generate_and_publish(user_id: int, *, node_id: str,
 
         # 题目来源**文件**：按小节出题取该节 sources，否则取节点 sources（可能为空）
         source_docs = _source_docs_for(kg, node_id, section_id)
+        effective_lib_id = library_id if library_id is not None else (node.get("library_id") or "")
         ids = store.save_questions(questions, subject=subject,
                                    difficulty=difficulty, source="chat",
                                    source_docs=source_docs,
-                                   section_id=section_id)
+                                   section_id=section_id,
+                                   library_id=effective_lib_id)
         for qid in ids:
             _mount_quiz_ref(kg, node_id, qid, section_id)
 
@@ -272,7 +279,7 @@ async def generate_and_publish(user_id: int, *, node_id: str,
 
 
 async def _run_guarded(user_id: int, node_id: str, count: int,
-                       section_id: str = "") -> None:
+                       section_id: str = "", library_id: str | None = None) -> None:
     """
     后台子任务外壳：**无论成败/超时都必须回报主对话**（否则学生永远等不到题目）。
 
@@ -286,9 +293,11 @@ async def _run_guarded(user_id: int, node_id: str, count: int,
              section_id=section_id, count=count)
     ok, reason = True, ""
     try:
+        gen_kwargs = {"node_id": node_id, "section_id": section_id, "count": count}
+        if library_id is not None:
+            gen_kwargs["library_id"] = library_id
         await asyncio.wait_for(
-            generate_and_publish(user_id, node_id=node_id, section_id=section_id,
-                                 count=count),
+            generate_and_publish(user_id, **gen_kwargs),
             timeout=CHAT_QUIZ_TIMEOUT_SECS,
         )
     except asyncio.TimeoutError:
@@ -311,7 +320,8 @@ async def _run_guarded(user_id: int, node_id: str, count: int,
 
 def start_background_generation(user_id: int, *, node_id: str,
                                 section_id: str = "",
-                                count: int = CHAT_QUIZ_COUNT) -> bool:
+                                count: int = CHAT_QUIZ_COUNT,
+                                library_id: str | None = None) -> bool:
     """
     起一个后台出题任务（工具 handler / 小节出题端点调用）。
 
@@ -328,5 +338,5 @@ def start_background_generation(user_id: int, *, node_id: str,
     _INFLIGHT[user_id] = True
     # runtime.spawn 保强引用：裸 create_task 的返回值没人持有，任务可能被 GC 掉 mid-run
     # → finally 不执行 → `_INFLIGHT` 永不释放 → 该用户此后永远"已有一道题在生成中"
-    runtime.spawn(_run_guarded(user_id, node_id, count, section_id))
+    runtime.spawn(_run_guarded(user_id, node_id, count, section_id, library_id))
     return True

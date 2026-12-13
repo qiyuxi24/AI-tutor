@@ -13,12 +13,19 @@ from ._common import _parse_sources
 
 
 class _KGBase:
-    def __init__(self, user_id: int, data_dir: Optional[Path] = None):
+    def __init__(
+        self,
+        user_id: int,
+        data_dir: Optional[Path] = None,
+        library_id: Optional[str] = None,
+    ):
         if data_dir is None:
             data_dir = storage.knowledge_dir()
         self.data_dir = Path(data_dir)
         self.db_path = self.data_dir / "knowledge.db"
         self.user_id = user_id  # 当前用户 ID，用于数据隔离
+        # 可选知识库作用域：None = 兼容老路径（全用户图谱）；非空 = 严格限定在该库内
+        self.library_id: Optional[str] = (library_id or "").strip() or None
 
         # MD 文件按用户分目录，防止跨用户文件覆盖
         self.nodes_dir = self.data_dir / "nodes" / str(user_id)
@@ -74,23 +81,40 @@ class _KGBase:
 
     @property
     def nodes(self) -> list[dict]:
-        """只读属性：返回当前用户的所有节点列表（带缓存）"""
+        """只读属性：返回当前用户（或当前知识库）的所有节点列表（带缓存）"""
         if self._node_cache is None:
-            rows = self._conn.execute(
-                "SELECT * FROM nodes WHERE user_id = ?",
-                (self.user_id,)
-            ).fetchall()
+            if self.library_id is not None:
+                rows = self._conn.execute(
+                    "SELECT * FROM nodes WHERE user_id = ? AND library_id = ?",
+                    (self.user_id, self.library_id),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT * FROM nodes WHERE user_id = ?",
+                    (self.user_id,),
+                ).fetchall()
             self._node_cache = [self._row_to_node_dict(r) for r in rows]
         return self._node_cache
 
     @property
     def edges(self) -> list[dict]:
-        """只读属性：返回当前用户的所有边列表（带缓存）"""
+        """只读属性：返回当前用户（或当前知识库）的所有边列表（带缓存）"""
         if self._edge_cache is None:
-            rows = self._conn.execute(
-                "SELECT * FROM edges WHERE user_id = ?",
-                (self.user_id,)
-            ).fetchall()
+            if self.library_id is not None:
+                rows = self._conn.execute(
+                    """
+                    SELECT e.* FROM edges e
+                    JOIN nodes nf ON nf.id = e.from_node
+                    JOIN nodes nt ON nt.id = e.to_node
+                    WHERE e.user_id = ? AND nf.library_id = ? AND nt.library_id = ?
+                    """,
+                    (self.user_id, self.library_id, self.library_id),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT * FROM edges WHERE user_id = ?",
+                    (self.user_id,),
+                ).fetchall()
             self._edge_cache = [self._row_to_edge_dict(r) for r in rows]
         return self._edge_cache
 
@@ -111,12 +135,37 @@ class _KGBase:
         return dict(row)
 
     def get_node(self, node_id: str) -> Optional[dict]:
-        """根据 ID 查找节点（仅当前用户），未找到返回 None（参数化查询防注入）"""
-        row = self._conn.execute(
-            "SELECT * FROM nodes WHERE id = ? AND user_id = ?",
-            (node_id, self.user_id)
-        ).fetchone()
+        """根据 ID 查找节点（仅当前用户；设了 library_id 时同时限定库），未找到返回 None"""
+        if self.library_id is not None:
+            row = self._conn.execute(
+                "SELECT * FROM nodes WHERE id = ? AND user_id = ? AND library_id = ?",
+                (node_id, self.user_id, self.library_id),
+            ).fetchone()
+        else:
+            row = self._conn.execute(
+                "SELECT * FROM nodes WHERE id = ? AND user_id = ?",
+                (node_id, self.user_id),
+            ).fetchone()
         return self._row_to_node_dict(row) if row else None
+
+    def _edge_in_scope(self, edge_id: int) -> bool:
+        """检查边是否属于当前用户（以及设了 library_id 时两端节点均属于当前库）。"""
+        if self.library_id is None:
+            row = self._conn.execute(
+                "SELECT 1 FROM edges WHERE id = ? AND user_id = ?",
+                (edge_id, self.user_id),
+            ).fetchone()
+            return row is not None
+        row = self._conn.execute(
+            """
+            SELECT 1 FROM edges e
+            JOIN nodes nf ON nf.id = e.from_node
+            JOIN nodes nt ON nt.id = e.to_node
+            WHERE e.id = ? AND e.user_id = ? AND nf.library_id = ? AND nt.library_id = ?
+            """,
+            (edge_id, self.user_id, self.library_id, self.library_id),
+        ).fetchone()
+        return row is not None
 
     def _guard_human_content(self, caller: str, node_id: str) -> None:
         """
@@ -165,9 +214,15 @@ class _KGBase:
             )
 
     def get_node_ids(self) -> list[str]:
-        """返回当前用户所有节点的 ID 列表"""
-        rows = self._conn.execute(
-            "SELECT id FROM nodes WHERE user_id = ?",
-            (self.user_id,)
-        ).fetchall()
+        """返回当前用户（及当前 library_id 作用域内）所有节点的 ID 列表"""
+        if self.library_id is not None:
+            rows = self._conn.execute(
+                "SELECT id FROM nodes WHERE user_id = ? AND library_id = ?",
+                (self.user_id, self.library_id),
+            ).fetchall()
+        else:
+            rows = self._conn.execute(
+                "SELECT id FROM nodes WHERE user_id = ?",
+                (self.user_id,),
+            ).fetchall()
         return [r["id"] for r in rows]

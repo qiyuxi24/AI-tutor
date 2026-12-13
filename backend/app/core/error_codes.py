@@ -17,6 +17,7 @@
   E-EVENT-xxx : 事件总线（SSE 推送、队列异常等）
   E-QUIZ-xxx  : 出题模块（生成失败、格式异常、判分失败等）
   E-COLL-xxx  : 资源采集模块（任务不存在、执行失败等）
+  E-LIB-xxx   : 知识库实体与权限模块（库不存在、越权、学习需 Fork 等）
   E-SYS-xxx   : 通用/系统级（文件 I/O、未知异常等）
 """
 
@@ -120,6 +121,14 @@ class ErrorCode:
     # ── 资源采集模块 (E-COLL) ──
     COLL_TASK_NOT_FOUND = ("E-COLL-001", "采集任务不存在")
     COLL_TASK_FAILED    = ("E-COLL-002", "采集任务创建失败，请稍后重试")
+
+    # ── 知识库实体与权限模块 (E-LIB) ──
+    LIB_NOT_FOUND           = ("E-LIB-001", "知识库不存在")
+    LIB_ACCESS_DENIED       = ("E-LIB-002", "无权访问该知识库")
+    LIB_WRITE_DENIED        = ("E-LIB-003", "无权编辑该知识库")
+    LIB_STUDY_REQUIRES_FORK = ("E-LIB-004", "他人知识库不可直接记录学习进度，请先 Fork 到自己名下")
+    LIB_DELETE_LAST_DENIED  = ("E-LIB-005", "至少保留一个知识库，无法删除最后一个库")
+    LIB_INVALID_OPERATION   = ("E-LIB-006", "无效的知识库操作")
 
     # ── 通用/系统层 (E-SYS) ──
     # 仅保留纯系统级错误（文件 I/O、未知异常等）

@@ -406,6 +406,51 @@ def test_delete_user_removes_rows_and_files(client, tmp_path):
     assert (Path(settings.profiles_dir) / "avatars").exists()  # 只删文件，别把整个头像目录端了
 
 
+def test_delete_user_auto_purges_libraries_and_library_members(client):
+    """library-core 新增表（libraries / library_members）因含 user_id 列，须被删号自动清理。"""
+    headers = _auth(client)
+    conn = sqlite3.connect(settings.db_path)
+    try:
+        with conn:
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS libraries (
+                    id TEXT PRIMARY KEY,
+                    user_id INTEGER NOT NULL,
+                    name TEXT NOT NULL,
+                    visibility TEXT NOT NULL DEFAULT 'private'
+                )
+            """)
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS library_members (
+                    library_id TEXT NOT NULL,
+                    user_id INTEGER NOT NULL,
+                    role TEXT NOT NULL,
+                    PRIMARY KEY (library_id, user_id)
+                )
+            """)
+            conn.execute(
+                "INSERT INTO libraries (id, user_id, name) VALUES "
+                "('lib_u1', 1, 'Alice库'), ('lib_u2', 2, 'Bob库')"
+            )
+            conn.execute(
+                "INSERT INTO library_members (library_id, user_id, role) VALUES "
+                "('lib_u2', 1, 'editor'), ('lib_u1', 2, 'viewer')"
+            )
+    finally:
+        conn.close()
+
+    r = client.delete("/api/v1/admin/users/1", headers=headers)
+    assert r.status_code == 200, r.text
+
+    conn = sqlite3.connect(settings.db_path)
+    try:
+        assert conn.execute("SELECT COUNT(*) FROM libraries WHERE user_id = 1").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM library_members WHERE user_id = 1").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM libraries WHERE user_id = 2").fetchone()[0] == 1
+    finally:
+        conn.close()
+
+
 def test_delete_user_is_audited(client):
     headers = _auth(client)
     client.delete("/api/v1/admin/users/2", headers=headers)

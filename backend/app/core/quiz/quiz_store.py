@@ -63,6 +63,7 @@ class QuizStore:
                     bloom_level    TEXT NOT NULL DEFAULT '', -- 认知层次（remember…create，空 = 未规划）
                     option_count   INTEGER NOT NULL DEFAULT 0, -- 实际选项数（0 = 该题型不适用）
                     plan_json      TEXT NOT NULL DEFAULT '', -- 该题槽位原文（JSON，便于复盘"当时为什么出这道"）
+                    library_id     TEXT NOT NULL DEFAULT '', -- 归属知识库 ID（library-core）
                     created_at     TEXT DEFAULT (datetime('now'))
                 )
             """)
@@ -126,10 +127,16 @@ class QuizStore:
             with self._conn:
                 self._conn.execute(
                     "ALTER TABLE questions ADD COLUMN plan_json TEXT NOT NULL DEFAULT ''")
-        # 索引必须在补列之后建（老表此刻才有 batch_id 列）
+        if "library_id" not in cols:
+            with self._conn:
+                self._conn.execute(
+                    "ALTER TABLE questions ADD COLUMN library_id TEXT NOT NULL DEFAULT ''")
+        # 索引必须在补列之后建（老表此刻才有 batch_id / library_id 列）
         with self._conn:
             self._conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_questions_batch ON questions (batch_id)")
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_questions_library ON questions (library_id)")
 
     def close(self) -> None:
         self._conn.close()
@@ -139,7 +146,8 @@ class QuizStore:
                        subject: str = "", node_id: Optional[int] = None,
                        difficulty: str = "medium", source: str = "",
                        source_docs: Optional[list[dict]] = None,
-                       section_id: str = "", batch_id: str = "") -> list[int]:
+                       section_id: str = "", batch_id: str = "",
+                       library_id: str = "") -> list[int]:
         """
         批量保存题目，返回题目 id 列表（兼容 Question 对象或 dict）。
 
@@ -176,8 +184,8 @@ class QuizStore:
                         (node_id, subject, type, question, options_json, answer_json,
                          points, difficulty, analysis, comment_prompt, knowledge_point,
                          source, source_docs, section_id, batch_id,
-                         cover_key, bloom_level, option_count, plan_json)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                         cover_key, bloom_level, option_count, plan_json, library_id)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """, (
                     node_id,
                     subject,
@@ -200,15 +208,23 @@ class QuizStore:
                     str(extra.get("bloom_level") or ""),
                     int(extra.get("option_count") or 0),
                     str(extra.get("plan_json") or ""),
+                    str(extra.get("library_id") or library_id or ""),
                 ))
                 ids.append(cur.lastrowid)
         return ids
 
     # ── 查询 ──
-    def get_question(self, question_id: int) -> Optional[dict]:
-        row = self._conn.execute(
-            "SELECT * FROM questions WHERE id = ?", (question_id,)
-        ).fetchone()
+    def get_question(self, question_id: int,
+                     library_id: Optional[str] = None) -> Optional[dict]:
+        if library_id is not None:
+            row = self._conn.execute(
+                "SELECT * FROM questions WHERE id = ? AND library_id = ?",
+                (question_id, library_id),
+            ).fetchone()
+        else:
+            row = self._conn.execute(
+                "SELECT * FROM questions WHERE id = ?", (question_id,)
+            ).fetchone()
         return self._row_to_question(dict(row)) if row else None
 
     def asked_questions(self, knowledge_point: str, limit: int = 20) -> list[str]:
@@ -246,22 +262,26 @@ class QuizStore:
         return self._row_to_question(dict(row)) if row else None
 
     def list_questions(self, subject: str = "",
-                       limit: int = 50, offset: int = 0) -> list[dict]:
+                       limit: int = 50, offset: int = 0,
+                       library_id: Optional[str] = None) -> list[dict]:
+        clauses: list[str] = []
+        params: list = []
         if subject:
-            rows = self._conn.execute(
-                "SELECT * FROM questions WHERE subject = ? ORDER BY id DESC "
-                "LIMIT ? OFFSET ?",
-                (subject, limit, offset),
-            ).fetchall()
-        else:
-            rows = self._conn.execute(
-                "SELECT * FROM questions ORDER BY id DESC LIMIT ? OFFSET ?",
-                (limit, offset),
-            ).fetchall()
+            clauses.append("subject = ?")
+            params.append(subject)
+        if library_id is not None:
+            clauses.append("library_id = ?")
+            params.append(library_id)
+        where = f"WHERE {' AND '.join(clauses)} " if clauses else ""
+        rows = self._conn.execute(
+            f"SELECT * FROM questions {where}ORDER BY id DESC LIMIT ? OFFSET ?",
+            (*params, limit, offset),
+        ).fetchall()
         return [self._row_to_question(dict(r)) for r in rows]
 
     def list_by_knowledge_point(self, knowledge_point: str,
-                                limit: int = 50) -> list[dict]:
+                                limit: int = 50,
+                                library_id: Optional[str] = None) -> list[dict]:
         """
         按知识点取题目（按 id 倒序），返回与 `list_questions` 同构的题目 dict 列表。
 
@@ -271,28 +291,45 @@ class QuizStore:
         """
         if not knowledge_point:
             return []
-        rows = self._conn.execute(
-            "SELECT * FROM questions WHERE knowledge_point = ? "
-            "ORDER BY id DESC LIMIT ?",
-            (knowledge_point, limit),
-        ).fetchall()
+        if library_id is not None:
+            rows = self._conn.execute(
+                "SELECT * FROM questions WHERE knowledge_point = ? AND library_id = ?"
+                " ORDER BY id DESC LIMIT ?",
+                (knowledge_point, library_id, limit),
+            ).fetchall()
+        else:
+            rows = self._conn.execute(
+                "SELECT * FROM questions WHERE knowledge_point = ? "
+                "ORDER BY id DESC LIMIT ?",
+                (knowledge_point, limit),
+            ).fetchall()
         return [self._row_to_question(dict(r)) for r in rows]
 
     # ── 题集（出题历史记录）──
-    def count_batches(self) -> int:
+    def count_batches(self, library_id: Optional[str] = None) -> int:
         """题集总数（分页用）。老行没有 batch_id → 各自算一个题集。"""
-        row = self._conn.execute(
-            f"SELECT COUNT(DISTINCT {_BATCH_KEY_SQL}) AS n FROM questions"
-        ).fetchone()
+        if library_id is not None:
+            row = self._conn.execute(
+                f"SELECT COUNT(DISTINCT {_BATCH_KEY_SQL}) AS n FROM questions"
+                " WHERE library_id = ?",
+                (library_id,),
+            ).fetchone()
+        else:
+            row = self._conn.execute(
+                f"SELECT COUNT(DISTINCT {_BATCH_KEY_SQL}) AS n FROM questions"
+            ).fetchone()
         return row["n"] if row else 0
 
-    def list_batches(self, limit: int = 50, offset: int = 0) -> list[dict]:
+    def list_batches(self, limit: int = 50, offset: int = 0,
+                     library_id: Optional[str] = None) -> list[dict]:
         """
         列出题集（= 出题历史），最新出的在前。
 
         一次 `save_questions` 调用 = 一个题集。老库里 `batch_id` 为空的历史行
         按 `legacy-<id>` 各自成组 —— 老题依然在历史里看得到，不会"找不到"。
         """
+        where = "WHERE library_id = ? " if library_id is not None else ""
+        params = (library_id, limit, offset) if library_id is not None else (limit, offset)
         rows = self._conn.execute(f"""
             SELECT
                 {_BATCH_KEY_SQL}     AS batch_id,
@@ -306,10 +343,10 @@ class QuizStore:
                 MAX(created_at)      AS created_at,
                 MAX(id)              AS last_id
             FROM questions
-            GROUP BY {_BATCH_KEY_SQL}
+            {where}GROUP BY {_BATCH_KEY_SQL}
             ORDER BY last_id DESC
             LIMIT ? OFFSET ?
-        """, (limit, offset)).fetchall()
+        """, params).fetchall()
         return [{
             "batch_id": r["batch_id"],
             "subject": r["subject"] or "",
@@ -322,7 +359,8 @@ class QuizStore:
             "created_at": r["created_at"] or "",
         } for r in rows]
 
-    def list_by_batch(self, batch_id: str, limit: int = 200) -> list[dict]:
+    def list_by_batch(self, batch_id: str, limit: int = 200,
+                      library_id: Optional[str] = None) -> list[dict]:
         """取某个题集里的题目（与 `list_questions` 同构）。空 batch_id → []。"""
         if not batch_id:
             return []
@@ -330,8 +368,20 @@ class QuizStore:
             raw = batch_id[len("legacy-"):]
             if not raw.isdigit():
                 return []
+            if library_id is not None:
+                rows = self._conn.execute(
+                    "SELECT * FROM questions WHERE id = ? AND library_id = ?",
+                    (int(raw), library_id),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT * FROM questions WHERE id = ?", (int(raw),)
+                ).fetchall()
+        elif library_id is not None:
             rows = self._conn.execute(
-                "SELECT * FROM questions WHERE id = ?", (int(raw),)
+                "SELECT * FROM questions WHERE batch_id = ? AND library_id = ?"
+                " ORDER BY id LIMIT ?",
+                (batch_id, library_id, limit),
             ).fetchall()
         else:
             rows = self._conn.execute(
@@ -363,10 +413,39 @@ class QuizStore:
                 f"DELETE FROM questions WHERE id IN ({qmarks})", ids)
         return len(ids)
 
-    def stats(self) -> dict:
-        row = self._conn.execute(
-            "SELECT COUNT(*) AS total FROM questions"
-        ).fetchone()
+    def delete_library_questions(self, library_id: str) -> int:
+        """删除某知识库名下的全部题目与关联作答记录，返回删掉的题数。"""
+        lib = (library_id or "").strip()
+        if not lib:
+            return 0
+        with self._conn:
+            ids = [
+                r["id"]
+                for r in self._conn.execute(
+                    "SELECT id FROM questions WHERE library_id = ?", (lib,)
+                )
+            ]
+            if not ids:
+                return 0
+            qmarks = ",".join("?" * len(ids))
+            self._conn.execute(
+                f"DELETE FROM attempts WHERE question_id IN ({qmarks})", ids
+            )
+            self._conn.execute(
+                f"DELETE FROM questions WHERE id IN ({qmarks})", ids
+            )
+        return len(ids)
+
+    def stats(self, library_id: Optional[str] = None) -> dict:
+        if library_id is not None:
+            row = self._conn.execute(
+                "SELECT COUNT(*) AS total FROM questions WHERE library_id = ?",
+                (library_id,),
+            ).fetchone()
+        else:
+            row = self._conn.execute(
+                "SELECT COUNT(*) AS total FROM questions"
+            ).fetchone()
         return {"total_questions": row["total"] if row else 0}
 
     # ── 作答记录 ──
@@ -439,6 +518,7 @@ class QuizStore:
             "bloom_level": row.get("bloom_level") or "",
             "option_count": int(row.get("option_count") or 0),
             "plan_json": row.get("plan_json") or "",
+            "library_id": row.get("library_id") or "",
             "created_at": row["created_at"],
         }
 
@@ -474,6 +554,13 @@ class QuizManager:
         if user_id not in self._stores:
             self._stores[user_id] = QuizStore(self.data_dir / str(user_id))
         return self._stores[user_id]
+
+    def delete_library_questions(self, user_id: int, library_id: str) -> int:
+        """删除某用户指定知识库的全部题目与作答；库文件不存在直接返回 0（不建空目录）。"""
+        db = self.data_dir / str(user_id) / "quiz.db"
+        if user_id not in self._stores and not db.exists():
+            return 0
+        return self._get_store(user_id).delete_library_questions(library_id)
 
 
 # 全局题库管理器单例
