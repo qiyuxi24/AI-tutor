@@ -235,7 +235,7 @@ def test_knowledge_routes_unified_library_access_and_cross_lib_isolation(isolate
     assert r_cw.status_code == 403
     assert "E-LIB-003" in r_cw.json()["detail"]
 
-    # Bob(editor) 不可调 study 动作（小节学习标记 / stats / learning-path）→ 403 [E-LIB-004]
+    # Bob(editor) 不可调 study 动作（小节学习标记 / learning-path）→ 403 [E-LIB-004]
     r_learn = c.put(
         f"/api/v1/knowledge/node/{n_pub}/section/sec1/learn?library_id={lib_shared}",
         json={"read": True},
@@ -244,9 +244,15 @@ def test_knowledge_routes_unified_library_access_and_cross_lib_isolation(isolate
     assert r_learn.status_code == 403
     assert "E-LIB-004" in r_learn.json()["detail"]
 
+    r_lp = c.get(f"/api/v1/knowledge/learning-path?library_id={lib_shared}", headers=bob)
+    assert r_lp.status_code == 403
+    assert "E-LIB-004" in r_lp.json()["detail"]
+
+    # GET /knowledge/stats 放宽为 read（供图谱学科侧栏渲染），但非所有者掌握度指标归零
     r_stats = c.get(f"/api/v1/knowledge/stats?library_id={lib_shared}", headers=bob)
-    assert r_stats.status_code == 403
-    assert "E-LIB-004" in r_stats.json()["detail"]
+    assert r_stats.status_code == 200
+    assert r_stats.json()["overall"]["mastery_avg"] == 0.0
+    assert r_stats.json()["overall"]["mastered_count"] == 0
 
 
 def test_kb_routes_unified_library_access_and_move_library(isolated_lib_env):

@@ -19,6 +19,7 @@ from app.api.v1.collector import router as collector_router
 from app.api.v1.agent_runs import router as agent_runs_router
 from app.api.v1.llm_models import router as llm_models_router
 from app.api.v1.libraries import router as libraries_router
+from app.api.v1.plaza import router as plaza_router
 from app.core import storage
 from app.core.config import settings
 from app.core.error_codes import ErrorCode, log_error
@@ -178,6 +179,7 @@ app.include_router(collector_router, prefix="/api/v1")
 app.include_router(agent_runs_router, prefix="/api/v1")
 app.include_router(llm_models_router, prefix="/api/v1")
 app.include_router(libraries_router, prefix="/api/v1")
+app.include_router(plaza_router, prefix="/api/v1")
 
 
 # ════════════════════════════════════════════

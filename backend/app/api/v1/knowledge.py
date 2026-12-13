@@ -54,7 +54,7 @@ from app.core.kg_taxonomy import assign_taxonomy
 from app.core.kg.skeleton import create_skeleton_from_plan
 from app.core.knowledge_graph import (
     KnowledgeGraph, LEARN_MARK_BY_USER, LEARN_MARKS, MASTERY_ALL_SECTIONS_PASSED,
-    read_learn_state,
+    new_learn_state, read_learn_state,
 )
 from app.core.prerequisite import (
     DEFAULT_MAX_PARENTS, DEFAULT_THRESHOLD, apply_candidates, infer_prerequisites,
@@ -81,6 +81,40 @@ def _open_kg(ctx: LibraryContext) -> KnowledgeGraph:
     if ctx.library_id is not None:
         return KnowledgeGraph(user_id=ctx.owner_id, library_id=ctx.library_id)
     return KnowledgeGraph(user_id=ctx.owner_id)
+
+
+def _sanitize_stat_entry(entry: dict) -> dict:
+    """非所有者读取统计时剥离原作者掌握度指标，保留学科与节点规模计数。"""
+    node_count = int(entry.get("node_count") or 0)
+    return {
+        **entry,
+        "mastered_count": 0,
+        "learning_count": 0,
+        "weak_count": 0,
+        "unstarted_count": node_count,
+        "mastery_avg": 0.0,
+        "completion_rate": 0.0,
+    }
+
+
+def _sanitize_stats_payload(data: dict) -> dict:
+    """整包剥离 compute_stats 中的作者学习进度，并按中性维度重排 by_subject。"""
+    sanitized_overall = _sanitize_stat_entry(data["overall"])
+    by_subject = [_sanitize_stat_entry(s) for s in data.get("by_subject") or []]
+    if len(by_subject) > 1:
+        unclassified = [
+            s for s in by_subject if s.get("subject") == graph_middleware.SUBJECT_UNCLASSIFIED
+        ]
+        normal = [
+            s for s in by_subject if s.get("subject") != graph_middleware.SUBJECT_UNCLASSIFIED
+        ]
+        normal.sort(key=lambda s: (-int(s.get("node_count") or 0), s.get("subject") or ""))
+        by_subject = normal + unclassified
+    return {
+        **data,
+        "overall": sanitized_overall,
+        "by_subject": by_subject,
+    }
 
 
 
@@ -202,7 +236,13 @@ async def get_graph(subject: str | None = Query(None, description="可选：按�
     ctx = unwrap_library_ctx(user_id)
     kg = _open_kg(ctx)
     try:
-        return graph_middleware.slice_graph(kg, subject=subject, board=board)
+        result = graph_middleware.slice_graph(kg, subject=subject, board=board)
+        if ctx.role != "owner":
+            result = {
+                **result,
+                "nodes": [{**n, "mastery": 0} for n in result.get("nodes") or []],
+            }
+        return result
     finally:
         kg.close()
 
@@ -347,9 +387,19 @@ async def get_boards(subject: str = Query(..., description="学科名，如'数�
     ctx = unwrap_library_ctx(user_id)
     kg = _open_kg(ctx)
     try:
+        boards = graph_middleware.list_boards(kg, subject)
+        if ctx.role != "owner":
+            boards = [
+                {
+                    **b,
+                    "mastered_count": 0,
+                    "mastery_avg": 0.0,
+                }
+                for b in boards
+            ]
         return {
             "subject": subject,
-            "boards": graph_middleware.list_boards(kg, subject),
+            "boards": boards,
         }
     finally:
         kg.close()
@@ -411,6 +461,7 @@ async def get_node_detail(node_id: str,
         # 小节元数据（不含正文）；老节点无 manifest → has_sections=False、sections=[]
         # learn：小节级学习状态（已懂/不懂/已读/通过）—— 与上面的生成 status 是两回事
         has_sections = kg.has_sections(node_id)
+        is_owner = ctx.role == "owner"
         sections = [
             {
                 "id": s.get("id"),
@@ -420,7 +471,7 @@ async def get_node_detail(node_id: str,
                 # 小节级溯源：本节的资料来源（`[{doc_id, doc_name, section, chunk_id}]`）
                 "sources": s.get("sources") or [],
                 "updated_at": s.get("updated_at", ""),
-                "learn": read_learn_state(s),
+                "learn": read_learn_state(s) if is_owner else new_learn_state(),
             }
             for s in (kg.list_sections(node_id) if has_sections else [])
         ]
@@ -437,6 +488,20 @@ async def get_node_detail(node_id: str,
                 elif edge["to_node"] == node_id:
                     related_ids.append(edge["from_node"])
 
+        learn_progress = (
+            kg.section_learn_progress(node_id)
+            if is_owner
+            else {
+                "total": len(sections),
+                "passed": 0,
+                "read": 0,
+                "mark_unknown": len(sections),
+                "mark_understood": 0,
+                "mark_confused": 0,
+                "all_passed": False,
+            }
+        )
+
         return {
             "id": node["id"],
             "name": node["name"],
@@ -445,11 +510,11 @@ async def get_node_detail(node_id: str,
             "content": content,
             "has_sections": has_sections,
             "sections": sections,
-            "learn_progress": kg.section_learn_progress(node_id),
+            "learn_progress": learn_progress,
             "tags": node.get("tags", []),
             "prerequisites": prerequisites,
             "related_nodes": related_ids,
-            "mastery": node.get("mastery", 0),
+            "mastery": node.get("mastery", 0) if is_owner else 0,
             "summary": node.get("summary", ""),
             "file_path": node.get("file_path", ""),
         }
@@ -1309,8 +1374,15 @@ async def search_nodes(q: str = Query("", description="按名称/摘要模糊匹
             else:
                 rank = 0
             items.append((rank, node))
-        # 同 rank 内：掌握度低在前（该学的先出现），再按名称稳定排序
-        items.sort(key=lambda p: (p[0], p[1].get("mastery") or 0, p[1].get("name") or ""))
+        is_owner = ctx.role == "owner"
+        # 同 rank 内：所有者按掌握度低在前，非所有者按名称中性排序（不泄漏作者掌握度）
+        items.sort(
+            key=lambda p: (
+                p[0],
+                (p[1].get("mastery") or 0) if is_owner else 0,
+                p[1].get("name") or "",
+            )
+        )
         return {
             "nodes": [{
                 "id": n.get("id"),
@@ -1318,7 +1390,7 @@ async def search_nodes(q: str = Query("", description="按名称/摘要模糊匹
                 "subject": n.get("subject") or "",
                 "board": n.get("board") or "",
                 "summary": (n.get("summary") or "")[:120],
-                "mastery": n.get("mastery") or 0,
+                "mastery": (n.get("mastery") or 0) if is_owner else 0,
                 "kind": "knowledge",
             } for _, n in items[:limit]],
             "total": len(items),
@@ -1329,18 +1401,21 @@ async def search_nodes(q: str = Query("", description="按名称/摘要模糊匹
 
 @router.get("/knowledge/stats")
 async def get_stats(subject: str | None = Query(None, description="可选：只统计指定学科，如'数据结构'"),
-                    user_id: LibraryContext = Depends(require_library_access("study"))):
+                    user_id: LibraryContext = Depends(require_library_access("read"))):
     """学科分量聚合（学科侧栏 / 跨学科汇总行数据源，单一数据源 = 图谱 mastery）。
 
     不建独立进度表：
         - overall:     全局（或指定学科）聚合，含四档计数 + mastery_avg / completion_rate
         - by_subject:  按学科分组（subject=None 时返回；含「未分类」合成项）
-    2026-11-15 撤「学习进度」仪表盘整页后，薄弱点 Top3 / 下一步推荐不再由此返回。
+    非所有者访问时（协作者 / 广场只读）保留学科列表与节点规模，但强制清零掌握度统计。
     """
     ctx = unwrap_library_ctx(user_id)
     kg = _open_kg(ctx)
     try:
-        return graph_middleware.compute_stats(kg, subject=subject or None)
+        data = graph_middleware.compute_stats(kg, subject=subject or None)
+        if ctx.role != "owner":
+            return _sanitize_stats_payload(data)
+        return data
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"获取学习进度统计失败：{str(e)}")
     finally:
@@ -1380,7 +1455,11 @@ async def export_knowledge(subject: str | None = Query(None, description="可选
             edges = [e for e in edges
                      if e["from_node"] in node_ids or e["to_node"] in node_ids]
 
-        nodes.sort(key=lambda n: (n.get("difficulty", 3), n.get("mastery", 0)))
+        is_owner = ctx.role == "owner"
+        if is_owner:
+            nodes.sort(key=lambda n: (n.get("difficulty", 3), n.get("mastery", 0)))
+        else:
+            nodes.sort(key=lambda n: (n.get("difficulty", 3), n.get("name") or ""))
 
         lines: list[str] = []
         title = f"{subject} 知识图谱" if subject else "知识图谱导出"
@@ -1391,10 +1470,11 @@ async def export_knowledge(subject: str | None = Query(None, description="可选
 
         lines.append("## 节点列表")
         for n in nodes:
+            mastery_val = (n.get("mastery", 0) or 0) if is_owner else 0
             mastery_label = {0: "未学", 1: "入门", 26: "熟悉", 51: "熟练", 76: "精通"}
             ml = next((v for k, v in sorted(mastery_label.items(), reverse=True)
-                       if n.get("mastery", 0) >= k), "未学")
-            lines.append(f"### {n['name']} (ID: {n['id']}, 掌握度: {n.get('mastery', 0)}/{ml}, "
+                       if mastery_val >= k), "未学")
+            lines.append(f"### {n['name']} (ID: {n['id']}, 掌握度: {mastery_val}/{ml}, "
                          f"难度: {n.get('difficulty', 3)})")
             if n.get("summary"):
                 lines.append(f"> {n['summary']}")
