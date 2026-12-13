@@ -17,13 +17,30 @@
  * 选中数显示在 `+` 的角标和面板底部「完成（N）」上。
  */
 import { ref, computed, nextTick, onMounted } from 'vue'
+import { getActivePinia } from 'pinia'
 import { useChatStore } from '../stores/chatStore'
+import { useLibraryStore } from '../stores/libraryStore.js'
 import { listLlmModels } from '../api/index.js'
 import ContextPicker from './ContextPicker.vue'
 import ModelPicker from './ModelPicker.vue'
 import AppIcon from './AppIcon.vue'
 
 const store = useChatStore()
+const libraryStore = getActivePinia() ? useLibraryStore() : null
+
+const isOwnerLib = computed(() => (libraryStore ? libraryStore.isOwner : true))
+const crossLibEnabled = computed(() => (libraryStore ? libraryStore.effectiveCrossLibrary : false))
+const crossLibTooltip = computed(() => {
+  if (!isOwnerLib.value) return '他人库对话仅只读问答，不可开启跨库检索'
+  return crossLibEnabled.value
+    ? '已开启跨库检索：联合检索你的全部自有知识库'
+    : '当前仅检索本知识库（点击开启跨自有库联合检索）'
+})
+
+function toggleCrossLibrary() {
+  if (!libraryStore || !isOwnerLib.value || store.loading) return
+  libraryStore.setCrossLibrarySearch(!libraryStore.crossLibrarySearch)
+}
 
 const text = ref('')
 const textareaRef = ref(null)
@@ -165,23 +182,40 @@ function handleKeydown(e) {
            面板锚在整块 composer 上、点外面即收（全局 v-click-outside，见 main.js）：
            点在输入框里也算"外面"—— 用户开始打字就该让面板让位。 -->
       <div class="composer-toolbar">
-        <div class="picker-anchor" v-click-outside="closePicker">
-          <button
-            class="add-btn"
-            :class="{ active: pickerOpen, filled: selectedCount }"
-            :disabled="store.loading"
-            :aria-label="selectedCount ? `引用资料或知识点（已选 ${selectedCount} 项）` : '引用资料或知识点'"
-            title="引用资料或知识点"
-            @click="togglePicker"
-          >
-            <AppIcon name="plus" :size="16" />
-            <span v-if="selectedCount" class="add-count">{{ selectedCount }}</span>
-          </button>
+        <div class="toolbar-left">
+          <div class="picker-anchor" v-click-outside="closePicker">
+            <button
+              class="add-btn"
+              :class="{ active: pickerOpen, filled: selectedCount }"
+              :disabled="store.loading"
+              :aria-label="selectedCount ? `引用资料或知识点（已选 ${selectedCount} 项）` : '引用资料或知识点'"
+              title="引用资料或知识点"
+              @click="togglePicker"
+            >
+              <AppIcon name="plus" :size="16" />
+              <span v-if="selectedCount" class="add-count">{{ selectedCount }}</span>
+            </button>
 
-          <ContextPicker
-            v-if="pickerOpen"
-            @close="closePicker"
-          />
+            <ContextPicker
+              v-if="pickerOpen"
+              @close="closePicker"
+            />
+          </div>
+
+          <!-- 跨库检索开关胶囊（默认关闭 = 仅当前库；他人库禁用并提示「他人库只读问答」） -->
+          <button
+            v-if="libraryStore"
+            type="button"
+            class="cross-lib-btn"
+            :class="{ active: crossLibEnabled, 'is-readonly': !isOwnerLib }"
+            :disabled="!isOwnerLib || store.loading"
+            :aria-pressed="crossLibEnabled"
+            :title="crossLibTooltip"
+            @click="toggleCrossLibrary"
+          >
+            <AppIcon name="globe" :size="13" />
+            <span>{{ isOwnerLib ? '跨库检索' : '他人库只读问答' }}</span>
+          </button>
         </div>
 
         <div class="toolbar-right">
@@ -419,6 +453,49 @@ function handleKeydown(e) {
   font-weight: 600;
   line-height: 1;
 }
+
+.toolbar-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.cross-lib-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 9px;
+  border-radius: var(--radius-full);
+  border: 1px solid var(--color-border);
+  background: transparent;
+  color: var(--color-text-secondary);
+  font-size: 12px;
+  font-family: inherit;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: color 0.15s ease, border-color 0.15s ease, background 0.15s ease;
+}
+.cross-lib-btn:hover:not(:disabled) {
+  color: var(--color-accent-hover);
+  border-color: var(--color-accent);
+  background: var(--color-accent-light);
+}
+.cross-lib-btn.active {
+  color: var(--color-accent-hover);
+  border-color: var(--color-accent);
+  background: var(--color-accent-light);
+  font-weight: 500;
+}
+.cross-lib-btn:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+.cross-lib-btn.is-readonly {
+  background: var(--color-bg-hover);
+  color: var(--color-text-placeholder);
+}
+.cross-lib-btn:focus-visible { outline: 2px solid var(--color-accent); outline-offset: 2px; }
 
 .toolbar-right {
   display: flex;

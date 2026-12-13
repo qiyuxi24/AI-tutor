@@ -20,6 +20,7 @@
 import { ref, onMounted, onUnmounted, computed, watch } from 'vue'
 import { useChatStore, BACKEND_RELOADED_EVENT } from '../stores/chatStore'
 import { useAuthStore } from '../stores/authStore'
+import { useLibraryStore } from '../stores/libraryStore.js'
 import { formatError, clientError } from '../utils/errorCodes.js'
 import { notifyError, notifyInfo } from '../utils/feedback'
 import { ballPrefs, loadBallPrefs } from '../utils/floatingBall.js'
@@ -47,11 +48,61 @@ import KbView from './KbView.vue'
 import LectureImportView from './LectureImportView.vue'
 import LectureDetailView from './LectureDetailView.vue'
 import SettingsView from './SettingsView.vue'
+import PlazaView from './PlazaView.vue'
+import LibrarySwitcher from '../components/LibrarySwitcher.vue'
+import LibraryManageModal from '../components/LibraryManageModal.vue'
+import LibraryCollabModal from '../components/LibraryCollabModal.vue'
+import ReadOnlyForkBanner from '../components/ReadOnlyForkBanner.vue'
+import PlazaDetailModal from '../components/PlazaDetailModal.vue'
 import AppIcon from '../components/AppIcon.vue'
 
 const store = useChatStore()
 const authStore = useAuthStore()
+const libraryStore = useLibraryStore()
 const viewMode = ref('chat')
+
+// ─── 知识库管理 / 协作与血缘 / 邀请码加入 / 祖先预览弹窗状态 ───
+const showLibManage = ref(false)
+const libManageMode = ref('create')
+const libManageTarget = ref(null)
+const showLibCollab = ref(false)
+const libCollabTarget = ref(null)
+const showJoinInvite = ref(false)
+const lineagePreviewVisible = ref(false)
+const lineagePreviewId = ref('')
+
+function openCreateLibrary() {
+  libManageMode.value = 'create'
+  libManageTarget.value = null
+  showLibManage.value = true
+}
+
+function openManageLibrary(lib) {
+  libManageMode.value = 'edit'
+  libManageTarget.value = lib || libraryStore.activeLibrary
+  showLibManage.value = true
+}
+
+function openCollabModal(lib) {
+  libCollabTarget.value = lib || libraryStore.activeLibrary
+  showLibCollab.value = true
+}
+
+function openJoinModal() {
+  showJoinInvite.value = true
+}
+
+function openLineagePreview(libId) {
+  if (!libId) return
+  lineagePreviewId.value = libId
+  lineagePreviewVisible.value = true
+}
+
+function handleOpenLibraryView() {
+  showLibCollab.value = false
+  lineagePreviewVisible.value = false
+  viewMode.value = 'graph'
+}
 
 /**
  * 活动栏高亮用哪个 id：课时页是「视频导入」的下钻子页，不是一级页面
@@ -91,8 +142,14 @@ const rightReserve = computed(() => (kbCollapsed.value ? 0 : kbWidth.value))
  * 恒为 undefined 且会让 fetchPathBoard 内部报错 —— 2026-09-29 一并清掉。
  */
 watch(
-  () => [graphNavTab.value, store.currentSubject],
-  ([tab]) => { if (tab === 'path') store.fetchPathBoard() },
+  () => [graphNavTab.value, store.currentSubject, libraryStore.canStudy],
+  ([tab, _subj, canStudy]) => {
+    if (!canStudy && tab === 'path') {
+      graphNavTab.value = 'subject'
+      return
+    }
+    if (tab === 'path' && canStudy) store.fetchPathBoard()
+  },
   { immediate: true }
 )
 
@@ -275,13 +332,15 @@ function handleOpenQuiz({ nodeId = '', nodeName, questionId = null }) {
 /**
  * NodeDetail 保存内容：通过 Store.updateNodeContent() 执行。
  */
-async function handleNodeDetailSave({ nodeId, content, onResult }) {
+async function handleNodeDetailSave({ nodeId, content, expectedVersion, onResult }) {
   try {
-    await store.updateNodeContent(nodeId, { content })
-    if (onResult) onResult(null)
+    const data = await store.updateNodeContent(nodeId, {
+      content,
+      ...(expectedVersion != null ? { expected_version: expectedVersion } : {}),
+    })
+    if (onResult) onResult(null, data)
   } catch (e) {
-    const msg = formatError(e, { action: '保存节点内容' })
-    if (onResult) onResult(msg)
+    if (onResult) onResult(e)
   }
 }
 
@@ -395,6 +454,13 @@ async function handleShowInGraph({ docId, docName }) {
   }
 }
 
+// 切换知识库时立即关闭上一个库的节点详情弹窗与来源高亮，避免跨库串态
+watch(() => libraryStore.libraryEpoch, () => {
+  nodeDetailVisible.value = false
+  nodeDetailModal.value = null
+  sourceHighlight.value = null
+})
+
 // 用户手动切到别的学科 → 高亮节点不在画布上了，清掉（程序自己切到 subject 的那次不触发）
 watch(() => store.currentSubject, (s) => {
   if (sourceHighlight.value && s && s !== sourceHighlight.value.subject) {
@@ -444,7 +510,7 @@ const slideTransition = {
 
 <template>
   <div class="app-container">
-    <!-- ═══ 活动栏 + 内容区域（无顶部栏，全沉浸） ═══ -->
+    <!-- ═══ 活动栏 + 工作区列（顶部 40px 知识库栏 + 内容区） ═══ -->
     <ActivityBar
       :active-view="activityView"
       @select="handleActivitySelect"
@@ -452,7 +518,21 @@ const slideTransition = {
       @switch-account="openAccountSwitch"
     />
 
-    <div class="content-region">
+    <div class="workspace-column">
+      <header v-if="authStore.isLoggedIn" class="workspace-topbar">
+        <LibrarySwitcher
+          @create="openCreateLibrary"
+          @manage="openManageLibrary"
+          @collab="openCollabModal"
+          @join="openJoinModal"
+        />
+        <ReadOnlyForkBanner
+          v-if="libraryStore.loaded && !libraryStore.canStudy"
+          compact
+        />
+      </header>
+
+      <div class="content-region">
       <!-- 对话页 -->
       <Transition name="view-fade" v-bind="slideTransition">
         <div v-if="viewMode === 'chat'" class="chat-layout" data-view="chat">
@@ -518,6 +598,7 @@ const slideTransition = {
                 <span>学科分类</span>
               </button>
               <button
+                v-if="libraryStore.canStudy"
                 class="graph-nav-tab"
                 role="tab"
                 :class="{ active: graphNavTab === 'path' }"
@@ -627,10 +708,18 @@ const slideTransition = {
             v-model:width="kbWidth"
             v-model:collapsed="kbCollapsed"
           >
-            <KbPanel :key="viewEpoch" @show-in-graph="handleShowInGraph" />
+            <KbPanel :key="`${viewEpoch}-${libraryStore.libraryEpoch}`" @show-in-graph="handleShowInGraph" />
           </SidePanel>
         </div>
       </Transition>
+
+      <!-- 知识库广场一级页面 -->
+      <PlazaView
+        v-if="viewMode === 'plaza'"
+        :key="viewEpoch"
+        @open-library="handleOpenLibraryView"
+        @join-invite="openJoinModal"
+      />
 
       <!-- 知识库独立页：左栏文件树（KbPanel）+ 右侧常驻阅读/编辑区（DocWorkspace）。
            与图谱页右侧栏共用同一份 KbPanel，但两处职责不同：侧栏窄、只够边看图边挑资料
@@ -638,7 +727,7 @@ const slideTransition = {
            .md/.markdown/.txt 可直接编辑保存）。DocWorkspace 与节点详情弹窗共用同一个组件。 -->
       <KbView
         v-if="viewMode === 'kb'"
-        :key="viewEpoch"
+        :key="`${viewEpoch}-${libraryStore.libraryEpoch}`"
         @show-in-graph="handleShowInGraph"
         @open-lecture="(e) => openLecture(e.docId, e.title)"
       />
@@ -646,7 +735,7 @@ const slideTransition = {
       <!-- 视频课程导入（链接 → 讲义 → 知识库；依赖探测在组件 setup 里，故挂 viewEpoch） -->
       <LectureImportView
         v-if="viewMode === 'lecture'"
-        :key="viewEpoch"
+        :key="`${viewEpoch}-${libraryStore.libraryEpoch}`"
         @go-kb="handleGoKb"
         @open-lecture="(e) => openLecture(e.docId, e.title)"
       />
@@ -666,7 +755,7 @@ const slideTransition = {
       <!-- 出题页（可从节点详情侧边栏「试题」跳入并聚焦某题；无跳转时行为与原来一致） -->
       <QuizView
         v-if="viewMode === 'quiz'"
-        :key="quizViewKey + ':' + viewEpoch"
+        :key="`${quizViewKey}:${viewEpoch}-${libraryStore.libraryEpoch}`"
         :initial-subject="quizTarget?.nodeName || ''"
         :graph-node-id="quizTarget?.graphNodeId || ''"
         :focus-question-id="quizTarget?.questionId || null"
@@ -680,6 +769,7 @@ const slideTransition = {
         @replay-onboarding="replayOnboarding"
         @switch-account="openAccountSwitch"
       />
+      </div>
     </div>
 
     <!-- 知识图谱节点详情弹窗 -->
@@ -711,6 +801,40 @@ const slideTransition = {
 
     <!-- 新手引导：登录后再展示（未登录时挂着会被登录墙遮住，语义也不对） -->
     <OnboardingGuide v-if="authStore.isLoggedIn" ref="onboardingRef" />
+
+    <!-- 知识库管理弹窗（新建 / 编辑 / 发布 / 删除） -->
+    <LibraryManageModal
+      :visible="showLibManage"
+      :mode="libManageMode"
+      :library="libManageTarget"
+      @close="showLibManage = false"
+    />
+
+    <!-- 协作与血缘弹窗（成员 / 邀请码 / Fork 血缘与贡献者统计） -->
+    <LibraryCollabModal
+      :visible="showLibCollab"
+      mode="manage"
+      :library="libCollabTarget"
+      @close="showLibCollab = false"
+      @open-plaza-preview="openLineagePreview"
+      @open-library="handleOpenLibraryView"
+    />
+
+    <!-- 独立「输入邀请码加入」小弹窗 -->
+    <LibraryCollabModal
+      :visible="showJoinInvite"
+      mode="join"
+      @close="showJoinInvite = false"
+      @joined="handleOpenLibraryView"
+    />
+
+    <!-- 从血缘链点击可访问祖先/派生库时复用广场只读预览弹窗 -->
+    <PlazaDetailModal
+      :visible="lineagePreviewVisible"
+      :library-id="lineagePreviewId"
+      @close="lineagePreviewVisible = false"
+      @open-library="handleOpenLibraryView"
+    />
   </div>
 </template>
 
@@ -723,8 +847,30 @@ const slideTransition = {
   display: flex;
 }
 
+.workspace-column {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.workspace-topbar {
+  height: 40px;
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 0 12px;
+  background: var(--color-bg-card);
+  border-bottom: 1px solid var(--color-border-default);
+  z-index: 30;
+}
+
 .content-region {
   flex: 1;
+  min-height: 0;
   overflow: hidden;
   position: relative;
   min-width: 0;
