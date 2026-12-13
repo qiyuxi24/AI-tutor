@@ -28,6 +28,13 @@ export const uploadKbFile = (file, parentId = null) => {
 export const deleteKbNode = (nodeId) =>
   apiClient.delete(`/api/v1/kb/node/${nodeId}`)
 
+/** 将自有单个资料或文件夹子树移到另一自有知识库（不触碰/不合并图谱） */
+export const moveKbNodeToLibrary = (nodeId, targetLibraryId, targetParentId = null) => {
+  const body = { target_library_id: targetLibraryId }
+  if (targetParentId != null) body.target_parent_id = targetParentId
+  return apiClient.post(`/api/v1/kb/node/${nodeId}/move-library`, body)
+}
+
 /**
  * 读取文件节点已解析的正文（只读预览，不改库）
  * resp: { status, node_id, name, markdown, chars, total_chars, truncated, editable }
@@ -149,6 +156,10 @@ export const reorderLectureItem = (taskId, itemId, delta) =>
 
 // ═══ 节点小节化：小节正文按需读取 / 生成 / 删除 ═══
 
+/** 读取单个知识点详情（老单 MD 刷新最新正文/版本号与署名用） */
+export const fetchNodeDetail = (nodeId) =>
+  apiClient.get(`/api/v1/knowledge/node/${encodeURIComponent(nodeId)}`)
+
 /**
  * 读取单个小节正文（懒加载：点开哪节读哪节，不一次拉全部）
  * resp: { id, title, kind, status, content }
@@ -168,8 +179,11 @@ export const deleteNodeSection = (nodeId, sectionId) =>
  * 后端 `write_section` 同时把该节标 filled、刷新 updated_at，并触发节点重索引。
  * resp: { status, node_id, section_id, chars, total_chars }；节点/小节不存在 → 404，超长 → 400
  */
-export const saveNodeSection = (nodeId, sectionId, content) =>
-  apiClient.put(`/api/v1/knowledge/node/${nodeId}/section/${sectionId}`, { content })
+export const saveNodeSection = (nodeId, sectionId, content, expectedVersion = null) => {
+  const body = { content }
+  if (expectedVersion != null) body.expected_version = expectedVersion
+  return apiClient.put(`/api/v1/knowledge/node/${nodeId}/section/${sectionId}`, body)
+}
 
 /**
  * 列出节点下的试题（懒加载：打开节点详情时才请求，不随图谱列表批量拉）

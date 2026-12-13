@@ -1,7 +1,9 @@
 import { defineStore } from 'pinia'
 import { ref, computed } from 'vue'
 import { apiClient } from '../api/index.js'
+import { setActiveLibraryId } from '../api/libraryContext.js'
 import { useChatStore } from './chatStore.js'
+import { useLibraryStore } from './libraryStore.js'
 import { encryptPassword } from '../utils/crypto.js'
 import { formatError } from '../utils/errorCodes.js'
 
@@ -73,12 +75,22 @@ export const useAuthStore = defineStore('auth', () => {
     password: await encryptPassword(password, { refresh }),
   })
 
+  function _resetLibraryState() {
+    setActiveLibraryId('')
+    try {
+      useLibraryStore().reset()
+    } catch {
+      // 无活跃 pinia 时忽略
+    }
+  }
+
   // ─── 注册 ───
   async function register(username, password) {
     loginError.value = ''
     try {
       const { data } = await _postEncrypted(
         '/api/v1/auth/register', _credentialBody(username, password))
+      _resetLibraryState()
       setToken(data.token)
       setUser(data.user)
       return true
@@ -94,6 +106,7 @@ export const useAuthStore = defineStore('auth', () => {
     try {
       const { data } = await _postEncrypted(
         '/api/v1/auth/login', _credentialBody(username, password))
+      _resetLibraryState()
       setToken(data.token)
       setUser(data.user)
       return true
@@ -121,6 +134,7 @@ export const useAuthStore = defineStore('auth', () => {
   function logout() {
     setToken(null)
     setUser(null)
+    _resetLibraryState()
     // 会话没了，常驻 SSE 必须一起断（A3-1）：它带着 token 走 query，
     // 不清就会拿一个已失效的 token 无限重连（后端 401 → onerror → 再连）。
     // chatStore 不反向静态依赖本模块，故直接引入；调用点（401 处理 / onMounted）
