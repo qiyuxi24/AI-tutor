@@ -57,6 +57,24 @@ def _run_sync_handler(handler, args, kg, name: str) -> str:
         return _tool_error(name, e)
 
 
+def _check_read_only_guard(name: str, kg) -> str | None:
+    """运行时 fail-closed 守卫：只读对话仅允许调用 READ_ONLY_CHAT_TOOLS 白名单内工具。"""
+    if not getattr(kg, "read_only", False):
+        return None
+    from app.core.agent.plan import READ_ONLY_CHAT_TOOLS
+    if name in READ_ONLY_CHAT_TOOLS:
+        return None
+    log_error(
+        ErrorCode.LLM_TOOL_EXEC_FAILED,
+        detail=f"只读知识库对话禁止调用工具: {name}",
+        context={"tool": name},
+    )
+    return (
+        f"权限不足: 当前处于他人知识库只读对话模式，无法执行 {name}。"
+        "如需修改知识点或记录学习进度，请先 Fork 该知识库到自己名下。"
+    )
+
+
 def execute_kg_tool(tool_call, kg) -> str:
     """
     （同步入口，保留给测试与非 async 调用方）
@@ -75,6 +93,9 @@ def execute_kg_tool(tool_call, kg) -> str:
     name, spec = _resolve_spec(tool_call)
     if spec is None:
         return f"未知工具: {name}"
+    ro_err = _check_read_only_guard(name, kg)
+    if ro_err:
+        return ro_err
     args, err = _decode_args(tool_call, name)
     if err:
         return err
@@ -96,6 +117,9 @@ async def execute_kg_tool_async(tool_call, kg) -> str:
     name, spec = _resolve_spec(tool_call)
     if spec is None:
         return f"未知工具: {name}"
+    ro_err = _check_read_only_guard(name, kg)
+    if ro_err:
+        return ro_err
     args, err = _decode_args(tool_call, name)
     if err:
         return err

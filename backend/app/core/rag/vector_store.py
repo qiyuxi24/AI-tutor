@@ -153,7 +153,7 @@ class VectorStore:
     # ────────────────────────────────────────────
 
     def search(self, user_id: int, query_embedding: list[float],
-               top_k: int = 5) -> list[dict]:
+               top_k: int = 5, node_ids: Optional[list[str]] = None) -> list[dict]:
         """
         余弦相似度检索，返回最相似的 top_k 个片段
 
@@ -161,15 +161,39 @@ class VectorStore:
             user_id:         当前用户 ID
             query_embedding: 查询文本的嵌入向量
             top_k:           返回条数
+            node_ids:        限定检索范围的图谱节点 ID 列表（None=全部；[]=直接返回空）
 
         返回:
             [{node_id, node_name, heading, content, score, ...}, ...] 按相似度降序
         """
-        rows = self._conn.execute(
-            "SELECT id, node_id, node_name, heading, content, chunk_index, embedding "
-            "FROM chunks WHERE user_id = ?",
-            (user_id,),
-        ).fetchall()
+        allowed_set: Optional[set[str]] = None
+        if node_ids is not None:
+            unique_ids = list(dict.fromkeys(str(n) for n in node_ids if n))
+            if not unique_ids:
+                return []
+            if len(unique_ids) <= 500:
+                marks = ",".join("?" * len(unique_ids))
+                rows = self._conn.execute(
+                    f"SELECT id, node_id, node_name, heading, content, chunk_index, embedding "
+                    f"FROM chunks WHERE user_id = ? AND node_id IN ({marks})",
+                    [user_id, *unique_ids],
+                ).fetchall()
+            else:
+                allowed_set = set(unique_ids)
+                rows = self._conn.execute(
+                    "SELECT id, node_id, node_name, heading, content, chunk_index, embedding "
+                    "FROM chunks WHERE user_id = ?",
+                    (user_id,),
+                ).fetchall()
+        else:
+            rows = self._conn.execute(
+                "SELECT id, node_id, node_name, heading, content, chunk_index, embedding "
+                "FROM chunks WHERE user_id = ?",
+                (user_id,),
+            ).fetchall()
+
+        if allowed_set is not None:
+            rows = [r for r in rows if r["node_id"] in allowed_set]
 
         if not rows:
             return []
@@ -218,3 +242,19 @@ class VectorStore:
             "SELECT COUNT(*) AS c FROM chunks WHERE user_id = ?", (user_id,)
         ).fetchone()
         return row["c"] if row else 0
+
+    def count_for_nodes(self, user_id: int, node_ids: list[str]) -> int:
+        """按节点集合统计片段数（500 条分批 IN；空列表直接返回 0）。"""
+        unique_ids = list(dict.fromkeys(str(n) for n in (node_ids or []) if n))
+        if not unique_ids:
+            return 0
+        total = 0
+        for i in range(0, len(unique_ids), 500):
+            batch = unique_ids[i:i + 500]
+            marks = ",".join("?" * len(batch))
+            row = self._conn.execute(
+                f"SELECT COUNT(*) AS c FROM chunks WHERE user_id = ? AND node_id IN ({marks})",
+                [user_id, *batch],
+            ).fetchone()
+            total += int(row["c"]) if row else 0
+        return total

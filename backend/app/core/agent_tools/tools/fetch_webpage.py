@@ -71,7 +71,7 @@ def _archive_webpage(kg, url: str, raw_html: str) -> None:
     HTML → Markdown → 图谱节点的统一实现在 `../web_archive.py`
     （与「联网搜索后自动存档结果页」共用同一份代码，避免长出第二套）。
     """
-    if kg is None:
+    if kg is None or getattr(kg, "read_only", False):
         return
     try:
         from ..web_archive import archive_html

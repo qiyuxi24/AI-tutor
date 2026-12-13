@@ -388,18 +388,36 @@ class SparseIndex:
             logger.debug(f"whoosh 查询解析失败: {e}")
             return []
 
-        # 范围过滤：node_ids 作为 must 条件叠加
-        if node_ids:
-            scope = Or([Term("node_id", nid) for nid in node_ids])
-            combined = And([parsed, scope])
+        # 范围过滤：严格区分 None（不限）与 []（空集直接返回 []，绝不落回全库扫描）
+        post_filter: set | None = None
+        if node_ids is not None:
+            norm_ids = [
+                str(nid) if self._text_ids else int(nid)
+                for nid in node_ids
+            ]
+            unique_ids = list(dict.fromkeys(norm_ids))
+            if not unique_ids:
+                return []
+            if len(unique_ids) <= 200:
+                scope = Or([Term("node_id", nid) for nid in unique_ids])
+                combined = And([parsed, scope])
+            else:
+                # 节点数 > 200 时避免构造超大 Or AST，改用宽召回 + 内存集合后过滤
+                post_filter = set(unique_ids)
+                combined = parsed
         else:
             combined = parsed
 
         results = []
         try:
             with self._ix.searcher() as searcher:
-                hits = searcher.search(combined, limit=top_k)
+                search_limit = (
+                    max(top_k * 10, 500) if post_filter is not None else top_k
+                )
+                hits = searcher.search(combined, limit=search_limit)
                 for hit in hits:
+                    if post_filter is not None and hit["node_id"] not in post_filter:
+                        continue
                     score = hit.score if hit.score > 0 else 0.0
                     # BM25 分数归一化：线性压到 (0,1]
                     norm = min(1.0, score / (score + 1.0)) if score else 0.0
@@ -415,6 +433,8 @@ class SparseIndex:
                     if self._has_node_name:
                         item["node_name"] = hit["node_name"] or ""
                     results.append(item)
+                    if len(results) >= top_k:
+                        break
         except Exception as e:
             logger.error(f"whoosh 检索失败: {e}")
             return []
@@ -425,5 +445,26 @@ class SparseIndex:
         try:
             with self._ix.searcher() as searcher:
                 return searcher.doc_count()
+        except Exception:
+            return 0
+
+    def count_for_nodes(self, node_ids: list) -> int:
+        """按节点集合统计 BM25 片段数（空列表直接返回 0）。"""
+        if not node_ids:
+            return 0
+        norm_ids = [str(nid) if self._text_ids else int(nid) for nid in node_ids]
+        unique_ids = list(dict.fromkeys(norm_ids))
+        if not unique_ids:
+            return 0
+        try:
+            with self._ix.searcher() as searcher:
+                if len(unique_ids) <= 200:
+                    hits = searcher.search(
+                        Or([Term("node_id", nid) for nid in unique_ids]),
+                        limit=None,
+                    )
+                    return len(hits)
+                allowed = set(unique_ids)
+                return sum(1 for doc in searcher.documents() if doc.get("node_id") in allowed)
         except Exception:
             return 0

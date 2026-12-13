@@ -20,6 +20,8 @@ class ChatRequest(BaseModel):
     # 来源是他自己的知识图谱）。两者都按"点名选中 = 整篇注入"处理，但取正文的出口不同。
     context_node_ids: Optional[List[str]] = None
     conv_id: Optional[str] = None            # 前端对话 ID：多端登录下按对话串行（不传 = 不串行）
+    library_id: Optional[str] = None         # 当前知识库 ID（缺省可回落 X-Library-Id 头或老兼容模式）
+    cross_library: bool = False              # True = 跨当前用户全部自有库联合检索（他人库强制关闭）
 
 class ChatResponse(BaseModel):
     """后端返回给前端的响应体"""

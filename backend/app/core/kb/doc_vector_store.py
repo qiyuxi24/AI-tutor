@@ -194,15 +194,26 @@ class DocVectorStore:
         返回:
             [{node_id, content, score, chunk_index}, ...] 按相似度降序
         """
-        if node_ids:
-            placeholders = ",".join("?" * len(node_ids))
-            sql = f"SELECT * FROM doc_chunks WHERE user_id = ? AND node_id IN ({placeholders})"
-            params: list = [user_id] + node_ids
+        allowed_set: set[int] | None = None
+        if node_ids is not None:
+            unique_ids = list(dict.fromkeys(int(n) for n in node_ids if n is not None))
+            if not unique_ids:
+                return []
+            if len(unique_ids) <= 500:
+                placeholders = ",".join("?" * len(unique_ids))
+                sql = f"SELECT * FROM doc_chunks WHERE user_id = ? AND node_id IN ({placeholders})"
+                params: list = [user_id, *unique_ids]
+            else:
+                allowed_set = set(unique_ids)
+                sql = "SELECT * FROM doc_chunks WHERE user_id = ?"
+                params = [user_id]
         else:
             sql = "SELECT * FROM doc_chunks WHERE user_id = ?"
             params = [user_id]
 
         rows = self._conn.execute(sql, params).fetchall()
+        if allowed_set is not None:
+            rows = [r for r in rows if int(r["node_id"]) in allowed_set]
         if not rows:
             return []
 
