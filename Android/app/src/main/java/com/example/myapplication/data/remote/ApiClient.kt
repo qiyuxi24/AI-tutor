@@ -26,6 +26,7 @@ class ApiClient(
     private val gson: Gson = Gson(),
     private val client: OkHttpClient = defaultClient(),
     private val onUnauthorized: (() -> Unit)? = null,
+    private val activeLibraryIdProvider: (() -> String?)? = null,
 ) {
 
     /** 暴露给 ChatApi 共用同一个 OkHttpClient 连接池与超时口径。 */
@@ -45,6 +46,7 @@ class ApiClient(
         type: Class<T>,
         authenticated: Boolean = true,
     ): ApiResult<T> = execute(
+        path = path,
         requestBuilder = Request.Builder().url(base + path).get(),
         type = type,
         authenticated = authenticated,
@@ -56,12 +58,14 @@ class ApiClient(
         body: Any,
         type: Class<T>,
         authenticated: Boolean = true,
+        extraHeaders: Map<String, String> = emptyMap(),
     ): ApiResult<T> = executeJson(
         method = "POST",
         path = path,
         body = body,
         type = type,
         authenticated = authenticated,
+        extraHeaders = extraHeaders,
     )
 
     /** 发一个 PATCH（JSON body）并解析成 [T]。 */
@@ -84,6 +88,7 @@ class ApiClient(
         type: Class<T>,
         authenticated: Boolean = true,
     ): ApiResult<T> = execute(
+        path = path,
         requestBuilder = Request.Builder().url(base + path).delete(),
         type = type,
         authenticated = authenticated,
@@ -95,26 +100,42 @@ class ApiClient(
         body: Any,
         type: Class<T>,
         authenticated: Boolean,
+        extraHeaders: Map<String, String> = emptyMap(),
     ): ApiResult<T> {
         val json = gson.toJson(body)
         return execute(
+            path = path,
             requestBuilder = Request.Builder()
                 .url(base + path)
                 .method(method, json.toRequestBody(JSON_MEDIA)),
             type = type,
             authenticated = authenticated,
+            extraHeaders = extraHeaders,
         )
     }
 
     private suspend fun <T> execute(
+        path: String,
         requestBuilder: Request.Builder,
         type: Class<T>,
         authenticated: Boolean,
+        extraHeaders: Map<String, String> = emptyMap(),
     ): ApiResult<T> = withContext(Dispatchers.IO) {
         if (authenticated) {
             val token = sessionStore.read()?.token
             if (!token.isNullOrBlank()) {
                 requestBuilder.header("Authorization", "Bearer $token")
+            }
+            if (shouldAttachLibraryHeader(path)) {
+                val activeLibId = activeLibraryIdProvider?.invoke()
+                if (!activeLibId.isNullOrBlank()) {
+                    requestBuilder.header("X-Library-Id", activeLibId)
+                }
+            }
+        }
+        for ((name, value) in extraHeaders) {
+            if (name.isNotBlank() && value.isNotBlank()) {
+                requestBuilder.header(name, value)
             }
         }
 
@@ -161,6 +182,25 @@ class ApiClient(
 
     companion object {
         private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
+
+        /**
+         * 需要自动附带 `X-Library-Id` 请求头的路径前缀白名单。
+         *
+         * 统一在 [ApiClient] 出口注入，确保 `GET /api/v1/kb/tree` 与 `POST /api/v1/kb/context`
+         * 以及图谱/题库/RAG 请求全部按当前激活知识库隔离；`/api/v1/plaza`、`/api/v1/auth`、
+         * `/api/v1/libraries` 不属于单库上下文作用域，绝不注入。
+         */
+        private val LIBRARY_SCOPED_PREFIXES = listOf(
+            "/api/v1/knowledge",
+            "/api/v1/kb",
+            "/api/v1/quiz",
+            "/api/v1/rag",
+        )
+
+        internal fun shouldAttachLibraryHeader(path: String): Boolean =
+            LIBRARY_SCOPED_PREFIXES.any { prefix ->
+                path == prefix || path.startsWith("$prefix/") || path.startsWith("$prefix?")
+            }
 
         /**
          * REST 与 SSE **共用同一份配置**（不另建 client，否则连接池与超时各一套）。

@@ -36,6 +36,7 @@ class ChatApi(
     private val client: OkHttpClient = ApiClient.defaultClient(),
     private val gson: Gson = Gson(),
     private val onUnauthorized: (() -> Unit)? = null,
+    private val activeLibraryIdProvider: (() -> String?)? = null,
 ) {
 
     /** 去掉尾部斜杠，防止 baseUrl 带斜杠时拼出双斜杠 URL。 */
@@ -62,13 +63,17 @@ class ChatApi(
         currentNode: String? = null,
         kbNodeIds: List<Long>? = null,
         kbNodeName: String? = null,
+        libraryId: String? = null,
     ): Flow<ChatEvent> = flow {
+        val effectiveLibraryId = libraryId?.takeIf { it.isNotBlank() }
+            ?: activeLibraryIdProvider?.invoke()?.takeIf { it.isNotBlank() }
         val payload = ChatRequest(
             messages = messages,
             currentNode = currentNode,
             kbNodeIds = kbNodeIds,
             kbNodeName = kbNodeName,
             convId = convId,
+            libraryId = effectiveLibraryId,
         )
 
         val builder = Request.Builder()
@@ -78,6 +83,9 @@ class ChatApi(
 
         sessionStore.read()?.token?.takeIf { it.isNotBlank() }?.let {
             builder.header("Authorization", "Bearer $it")
+        }
+        effectiveLibraryId?.let {
+            builder.header("X-Library-Id", it)
         }
 
         // 是否已经给过终结信号。用来保证 Done 只发一次 ——
