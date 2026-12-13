@@ -28,13 +28,13 @@
 import asyncio
 import json
 import logging
-from typing import AsyncGenerator
+from typing import AsyncGenerator, Optional
 from datetime import datetime
 from app.core.prompt_loader import get_system_prompt
 from app.core.agent.loop import run_agent_loop
 from app.core.agent.events import NullSink
 from app.core.agent_tools import TOOLS_PROMPT  # 注册表生成的「工具调用指南」段落
-from app.core.agent.plan import plan_for_learn, specs_for_plan
+from app.core.agent.plan import plan_for_learn, plan_for_read_only_chat, specs_for_plan
 from app.core.agent_tools.registry import build_authorization_block, build_tools_prompt
 from app.core.config import settings
 from app.core import runtime
@@ -43,6 +43,7 @@ from app.core.conversation_store import ConversationStore
 from app.core.graph_analyzer import GraphAnalyzer
 from app.core.knowledge_graph import KnowledgeGraph
 from app.core.profile import UserProfile
+from app.core.rag_scope import RagLibraryScope
 from app.core.token_counter import count_tokens
 from app.core.error_codes import ErrorCode, log_error, publish_error_event
 from app.core.event_bus import broadcast, GRAPH_UPDATED, TEXT_DELTA
@@ -224,25 +225,23 @@ def _truncation_note(shown: int, dropped: int) -> str:
             f"（共 {shown + dropped} 条）；需要更多依据时可再次检索。")
 
 
-def _build_selected_docs(user_id: int, kb: dict | None,
-                         max_tokens: int = SELECTED_DOCS_MAX_TOKENS) -> tuple[str, bool]:
+def _build_selected_docs(
+    user_id: int,
+    kb: dict | None,
+    max_tokens: int = SELECTED_DOCS_MAX_TOKENS,
+    allowed_library_ids: Optional[list[str]] = None,
+) -> tuple[str, bool]:
     """
     把用户**点名选中**的资料整篇注入（方案 A，2026-11-15）。
-
-    与 `_build_retrieval_context` 是两条不同的路，别合并：
-    - 检索路：不知道用户要看哪段 → 按 query 捞最相关的几条（有阈值、有截断、会漏）
-    - 本函数：用户已经点名"就这几份" → **整篇给**，不再挑片段（挑错就是答非所问）
-
-    所以这里**不过检索、不卡阈值、不做父级扩展**，只做一件事：按预算依次塞入全文，
-    塞不下的在尾部标注（不标会让模型以为读完了，比不注入更糟）。
 
     参数:
         kb: 前端传来的范围 {node_ids, name}；node_ids 可以是文件夹 ID（内部展开）。
             None / 空列表 → 返回 ("", False)（没有选中就没有额外注入）。
+        allowed_library_ids: 可选允许读取的知识库列表；非 None 时强制与库内文件集合求交集，
+            防止跨库 IDOR 点名偷读他人私有库资料。
 
     返回:
         (格式化 Markdown 区块, 是否因预算截断)；无正文可注入时返回 ("", False)。
-        调用方据「截断与否」决定还要不要跑知识库检索腿（未截断 = 全文已在，检索是重复）。
     """
     from app.core.kb.kb_manager import kb_manager
 
@@ -254,6 +253,9 @@ def _build_selected_docs(user_id: int, kb: dict | None,
     for nid in node_ids:
         file_ids.extend(kb_manager.collect_files(user_id, nid))
     file_ids = list(dict.fromkeys(file_ids))     # 去重保序（{node_ids} 可能含同族目录）
+    if allowed_library_ids is not None:
+        allowed_files = set(kb_manager.list_libraries_file_ids(user_id, allowed_library_ids))
+        file_ids = [f for f in file_ids if f in allowed_files]
     if not file_ids:
         return "", False
 
@@ -471,30 +473,22 @@ def _persist_turn(user_id: int, conv_id: str | None, user_text: str, result) -> 
 async def _build_graph_summary(kg: KnowledgeGraph, detailed: bool = True,
                                focus_node_id: str = "",
                                max_chars: int | None = None,
-                               focus_ids: list[str] | None = None) -> str:
+                               focus_ids: list[str] | None = None,
+                               hide_mastery: bool = False) -> str:
     """
     构建知识图谱摘要文本，注入到通用模板的 {knowledge_graph_summary} 占位符。
 
     **经 RAG 中间件取回**：图谱结构是 pipeline 的 required 源 `graph_structure`，
     与图谱片段 / 知识库片段同级暴露，消费层只依赖 RagHit（依赖倒置）。
-
-    参数:
-        kg:            KnowledgeGraph 实例（已绑定 user_id）
-        detailed:      True=附节点 MD 摘要；False=仅名称+标签
-        focus_node_id: 当前教学节点；注入体量超上限时优先保留其邻域
-        max_chars:     本次注入字符上限；None=settings.graph_inject_max_chars
-        focus_ids:     P1-1 本次 query 的**焦点节点**（由调用方从 current_node /
-                       本次 RAG 命中里算出）；非空 → 注入切成"全量骨架 + 焦点邻域"。
-                       注意本源仍是 required（与 query 无关、不受节流影响）——
-                       focus 只决定**细节给哪一块**，不改"图谱每次必在"的语义（契约 §8）。
     """
     from app.core.rag_pipeline import pipeline, RagContext
 
     hits = await pipeline.run(RagContext(
         user_id=kg.user_id, query="", sources={"graph_structure"},
+        read_only=hide_mastery,
         metadata={"kg": kg, "graph_detailed": detailed,
                   "focus_node_id": focus_node_id, "graph_max_chars": max_chars,
-                  "focus_ids": focus_ids},
+                  "focus_ids": focus_ids, "hide_mastery": hide_mastery},
     ))
     return "".join(h.content for h in hits if h.source == "graph_structure")
 
@@ -819,6 +813,8 @@ def ensure_section_quiz_scheduled(kg: KnowledgeGraph, result, *, store=None) -> 
     返回是否真的排期成功。任何异常都吞掉：兜底是增强项，不能影响对话。
     """
     try:
+        if getattr(kg, "read_only", False):
+            return False
         rounds = getattr(result, "rounds", None) or []
         if any((r or {}).get("tool") == "quiz_generate" for r in rounds):
             return False                       # 模型自己出了题，不插手
@@ -836,8 +832,15 @@ def ensure_section_quiz_scheduled(kg: KnowledgeGraph, result, *, store=None) -> 
                         f"{turn.section_id}）")
             return False
         from app.core.quiz.chat_quiz import start_background_generation
-        ok = start_background_generation(
-            user_id, node_id=turn.node_id, section_id=turn.section_id)
+        lib_id = getattr(kg, "library_id", None)
+        if lib_id is not None:
+            ok = start_background_generation(
+                user_id, node_id=turn.node_id, section_id=turn.section_id, library_id=lib_id
+            )
+        else:
+            ok = start_background_generation(
+                user_id, node_id=turn.node_id, section_id=turn.section_id
+            )
         logger.info(f"学习模式出题兜底（模型未出题，后端补一道）："
                     f"{turn.node_id}/{turn.section_id} → "
                     f"{'已排期' if ok else '已有出题任务在跑，跳过'}")
@@ -851,23 +854,10 @@ async def _build_system_prompt(messages: list, kg: KnowledgeGraph,
                               inject_tools: bool = False, current_node: str = "",
                               kb: dict | None = None,
                               context_node_ids: list[str] | None = None,
-                              tool_specs: list[dict] | None = None) -> tuple[str, str]:
+                              tool_specs: list[dict] | None = None,
+                              scope: Optional[RagLibraryScope] = None) -> tuple[str, str]:
     """
     构建系统提示词（合并原 _build_stream_prompt / _build_chat_prompt）。
-    
-    参数:
-        inject_tools: True=注入详细图谱 + 工具能力说明（生产唯一用法：/chat 与 /chat/stream 都传它）
-                      False=精简图谱、不注入工具说明（旧两段式架构"流式阶段"的遗留开关，
-                      已无生产调用点，保留给"纯教学、不给工具"的实验）
-        current_node: 当前教学位置的知识点 ID（可选；不存在时位置段写「未指定」）
-        kb: 知识库上下文范围 {node_ids: [...], name: str}，可选；
-            传入后：① 在该范围内检索（收窄）；② **整篇注入**这些文件的正文
-            （用户点名选中 = 别再挑片段，见 `_build_selected_docs`）
-        context_node_ids: 用户选中的**知识点**（图谱节点 ID）列表，可选；
-            与 kb 一样按"点名 = 整篇注入"处理（`_build_selected_nodes`）
-        tool_specs: 本轮实际发给模型的工具 spec（由 `specs_for_plan(plan)` 给出）。
-            None=全量（逐字节等于改动前）；[]=本轮禁工具 → 不注入指南。
-    返回: (system_prompt, last_user_message)
     """
     last_user_msg = next(
         (m.content if hasattr(m, 'content') else m['content']
@@ -875,38 +865,46 @@ async def _build_system_prompt(messages: list, kg: KnowledgeGraph,
          if (m.role if hasattr(m, 'role') else m['role']) == 'user'),
         ''
     )
-    # 加载用户画像（空画像返回 ""，不会把空模板注入提示词）
-    profile = UserProfile(user_id=kg.user_id)
+    actor_id = (
+        scope.actor_id
+        if scope is not None
+        else int(getattr(kg, "actor_id", None) or kg.user_id)
+    )
+    read_only = (
+        bool(scope.read_only_chat)
+        if scope is not None
+        else bool(getattr(kg, "read_only", False))
+    )
+    search_library_ids = (
+        scope.search_library_ids
+        if scope is not None
+        else getattr(kg, "rag_library_ids", None)
+    )
+    library_name_map = (
+        scope.library_name_map
+        if scope is not None
+        else (getattr(kg, "rag_library_names", None) or {})
+    )
+
+    # 加载实际提问者（actor_id）画像，绝不读取他人库作者（owner_id）的私密画像！
+    profile = UserProfile(user_id=actor_id)
     profile_text = profile.get_summary()
 
-    # 学生当前位置（参照系契约 I2-1 / AC-L2-2）：不得静默为空。
-    # 传了就校验 ID 真实存在（I1-2 同源：不把图谱里没有的 ID 当位置注入），
-    # 没传或 ID 不存在则显式写「未指定」，由模型按对话推断 —— 不新增任何检索。
     _focus = kg.get_node(current_node) if current_node else None
     current_position = (
         f"「{_focus['name']}」({_focus['id']})" if _focus
         else "未指定（由本次对话内容推断，推断出后固定在同一知识点上）"
     )
 
-    # 用户点名选中的资料/知识点：**整篇注入**（方案 A，2026-11-15）
-    # 这两条先算，因为它们决定还要不要跑对应的检索腿（见下方 sources）。
-    selected_docs, docs_truncated = _build_selected_docs(kg.user_id, kb)
+    # 用户点名选中的资料/知识点：**整篇注入**（与允许库文件集求交集防跨库 IDOR）
+    if search_library_ids is not None:
+        selected_docs, docs_truncated = _build_selected_docs(
+            kg.user_id, kb, allowed_library_ids=search_library_ids
+        )
+    else:
+        selected_docs, docs_truncated = _build_selected_docs(kg.user_id, kb)
     selected_nodes, nodes_truncated = _build_selected_nodes(kg, context_node_ids)
 
-    # 注入检索上下文（RAG 是增强而非必需：检索失败或为空时不影响主提示词）
-    # 去耦合：检索编排统一走 rag_pipeline，一次 run 按数据源分组生成图谱/知识库两个区块
-    # usage_mode 由上面同一个 profile 实例带下来，避免一次请求重复读画像文件
-    # 检索块先取一次：下面拼装要用，且降级重建时不重复检索
-    # ⚠ 必须在图谱注入**之前**：P1-1 用本次检索命中的节点当"焦点"（复用已有结果，
-    #   不新增任何检索/LLM 调用）。
-    #
-    # 某一路的正文已**完整**注入时，就把对应的检索腿关掉：全文已经包含那些材料的每一段，
-    # 再检索一遍只会把同样的内容以"片段"形式重复注入（模型会误当成两份依据），
-    # 还白花配额。只有正文被预算截断时才保留检索 —— 那时"哪几段相关"才是有用信息。
-    #
-    # `sources` 的语义是"**保留**哪些普通源"（None = 全部），不是"丢掉哪些"。
-    # 两条腿都保留时必须回 None —— 传 {"graph","kb"} 虽然等价，但会让
-    # `eval_graph_injection.py` 那种"用 sources 隔离变量"的调用方看不出区别。
     _ALL_RETRIEVAL_SOURCES = {"graph", "kb"}
     dropped: set[str] = set()
     if selected_docs and not docs_truncated:
@@ -916,35 +914,47 @@ async def _build_system_prompt(messages: list, kg: KnowledgeGraph,
     kept = _ALL_RETRIEVAL_SOURCES - dropped
     retrieval_sources = None if kept == _ALL_RETRIEVAL_SOURCES else kept
     graph_focus_out: list[str] = []
-    retrieval = await _build_retrieval_context(last_user_msg, kg.user_id, kb,
-                                              usage_mode=profile.get_usage_mode(),
-                                              sources=retrieval_sources,
-                                              focus_out=graph_focus_out)
+    retrieval_kwargs: dict = {
+        "usage_mode": profile.get_usage_mode(),
+        "sources": retrieval_sources,
+        "focus_out": graph_focus_out,
+    }
+    if scope is not None or search_library_ids is not None or read_only:
+        retrieval_kwargs.update(
+            actor_id=actor_id,
+            library_ids=search_library_ids,
+            library_name_map=library_name_map,
+            read_only=read_only,
+        )
+    retrieval = await _build_retrieval_context(
+        last_user_msg, kg.user_id, kb, **retrieval_kwargs
+    )
 
-    # P1-1 焦点（query）三档，全部零额外 LLM：
-    #   ① 显式 current_node（"去学习"进来时必有）；
-    #   ② 本次检索命中的图谱节点（取自上面同一次 pipeline.run，不重复检索）；
-    #   ③ 都没有 → 空 → 图谱注入退化为现状全量（不劣化）。
     focus_ids: list[str] = []
     if _focus:
         focus_ids = [_focus["id"]]
     elif graph_focus_out:
         focus_ids = graph_focus_out[:2]
 
+    graph_extra = {"hide_mastery": True} if read_only else {}
     graph_summary = await _build_graph_summary(
-        kg, detailed=inject_tools, focus_node_id=current_node, focus_ids=focus_ids)
+        kg, detailed=inject_tools, focus_node_id=current_node, focus_ids=focus_ids,
+        **graph_extra,
+    )
 
-    # 学习模式上下文（「去学习」进来时）：小节清单 + 学习状态 + 教学规则。
-    # 不适用（老节点 / 未选知识点）→ 空串，提示词与改动前完全一致。
-    # 开场轮走另一套（只报菜单），且**本轮禁工具**（协议层保证，见 run_agent_loop 的 no_tools）。
-    learn_kind = learn_mode_kind(kg, _focus, messages)
-    learn_block = (_build_learn_block(kg, _focus, opener=(learn_kind == "opener"))
-                   if learn_kind else "")
-    if learn_kind:
-        logger.info(
-            f"学习模式/{'开场轮（本轮禁调工具，只输出开场说明）' if learn_kind == 'opener' else '后续轮'}"
-            f"　知识点={(_focus or {}).get('id')}"
-        )
+    # 学习模式上下文：他人库只读对话强制跳过（不暴露作者小节学习态也不写 learning_sessions）
+    if read_only:
+        learn_kind = ""
+        learn_block = ""
+    else:
+        learn_kind = learn_mode_kind(kg, _focus, messages)
+        learn_block = (_build_learn_block(kg, _focus, opener=(learn_kind == "opener"))
+                       if learn_kind else "")
+        if learn_kind:
+            logger.info(
+                f"学习模式/{'开场轮（本轮禁调工具，只输出开场说明）' if learn_kind == 'opener' else '后续轮'}"
+                f"　知识点={(_focus or {}).get('id')}"
+            )
 
     def _assemble(graph_text: str) -> str:
         """按固定顺序拼装 system prompt（= 固定段 S2–S7 全集）。"""
@@ -964,8 +974,8 @@ async def _build_system_prompt(messages: list, kg: KnowledgeGraph,
             prompt += learn_block
         if inject_tools:
             prompt += _tool_capability_prompt(tool_specs)
-        # 图谱为空：放最后（最新指令优先级最高），覆盖退化的「框架约束」
-        if not kg.nodes:
+        # 图谱为空：只读对话不诱导模型写入节点，跳过 EMPTY_GRAPH_PROMPT
+        if not kg.nodes and not read_only:
             prompt += EMPTY_GRAPH_PROMPT
         return prompt
 
@@ -973,14 +983,12 @@ async def _build_system_prompt(messages: list, kg: KnowledgeGraph,
     fixed_tokens = count_tokens(system_prompt)
     budget = max(1, settings.llm_ctx_budget)
 
-    # 固定段越线强制降级（框架 §3.2「不得照发」）：能压的只有图谱结构注入（S4，
-    # 有外部还原源）；S1/S2/S9 不可压，S3 的 schema 每轮必发。guard 裁不动 system_prompt，
-    # 所以这一步必须在组装侧做。上限减半重建一次，仍越线记 error 照发（已无手段）。
     degrade_line = int(budget * FIXED_SEGMENT_DEGRADE_RATIO)
     if fixed_tokens > degrade_line and graph_summary:
         graph_summary = await _build_graph_summary(
             kg, detailed=inject_tools, focus_node_id=current_node,
             max_chars=max(1, len(graph_summary) // 2), focus_ids=focus_ids,
+            **graph_extra,
         )
         shrunk_prompt = _assemble(graph_summary)
         shrunk_tokens = count_tokens(shrunk_prompt)
@@ -1018,42 +1026,24 @@ async def _build_retrieval_context(student_message: str, user_id: int,
                                    usage_mode: str = "personal",
                                    graph_hops: int = 0,
                                    sources: set[str] | None = None,
-                                   focus_out: list | None = None) -> str:
+                                   focus_out: list | None = None,
+                                   *,
+                                   actor_id: Optional[int] = None,
+                                   library_ids: Optional[list[str]] = None,
+                                   library_name_map: Optional[dict[str, str]] = None,
+                                   read_only: bool = False) -> str:
     """
     通过 RAG 管道检索相关片段，构造注入系统提示词的检索上下文。
-
-    参数:
-        student_message: 学生当前消息
-        user_id:         用户 ID
-        kb:              知识库**检索范围** {node_ids, name} | None（None = 不限范围）。
-                         只用于收窄范围，不决定知识库源是否参与（源自证，见 KbRagSource）
-        usage_mode:      版权/用途模式（调用方从画像读好后传入，缺省 personal）
-        graph_hops:      图谱扩跳深度（0=纯语义检索，默认）。>0 时沿前置关系
-                         额外补出语义不相似的前置知识片段，供 A/B 实验对比。
-        sources:         **显式**源选择（None = 全部已注册源）；如 {"graph"} 表示只注入
-                        图谱片段（评测脚本要隔离变量时用）。注意这是"点明要哪些"，
-                        与"漏传参数导致源消失"是两件事。
-        focus_out:       可选出参列表：函数会把**图谱命中的 node_id**（按相关性降序）
-                        追加进去，供调用方做 P1-1 的 S4 选片焦点。**复用同一次检索**，
-                        不新增任何查询。
-
-    返回:
-        格式化的检索上下文 Markdown 文本（图谱区块 + 知识库区块）；
-        无相关内容时返回空字符串。
-
-    说明:
-        检索编排统一走 rag_pipeline，一次 run 并行检索所有已注册数据源，
-        按 source 分组生成两个区块，避免对同一 query 重复 embedding。
-        鲁棒性：pipeline 内部已做按需开关 + 单源超时/异常隔离，绝不抛错。
-        体量（2026-09-15，不变量 B-6）：S6 图谱 / S7 知识库**各自**截断到
-        `RETRIEVAL_SEGMENT_MAX_TOKENS`，一源超长不挤占另一源；截断时尾部标注展示范围。
-        位置（框架 §4.2）：当前问题同时出现在检索块**前后**（query-aware contextualization）。
     """
     from app.core.rag_pipeline import pipeline, RagContext
 
     hits = await pipeline.run(RagContext(
         user_id=user_id, query=student_message, top_k=5, kb=kb, sources=sources,
         mode=usage_mode, metadata={"graph_hops": graph_hops},
+        actor_id=actor_id,
+        library_ids=library_ids,
+        library_name_map=dict(library_name_map or {}),
+        read_only=read_only,
     ))
 
     graph_hits = [h for h in hits if h.source == "graph"]
@@ -1082,7 +1072,9 @@ async def _build_retrieval_context(student_message: str, user_id: int,
         ]
         for i, r in enumerate(graph_hits, 1):
             node_name = r.metadata.get("node_name") or r.path or "知识点"
-            lines.append(f"### 片段 {i}：{node_name}"
+            lib_name = (r.metadata or {}).get("library_name") or ""
+            lib_prefix = f"[{lib_name}] " if lib_name else ""
+            lines.append(f"### 片段 {i}：{lib_prefix}{node_name}"
                          + (f"（{r.heading}）" if r.heading else ""))
             lines.append(r.content)
         blocks.append("\n\n".join(lines) + _truncation_note(len(graph_hits), graph_dropped))
@@ -1095,8 +1087,10 @@ async def _build_retrieval_context(student_message: str, user_id: int,
             "以下是从你选择的知识库文档中检索到的与当前话题相关的内容片段，回答时可结合这些资料：",
         ]
         for i, r in enumerate(kb_hits, 1):
-            lines.append(f"### 片段 {i}"
-                         + (f"：{r.path}" if r.path else ""))
+            lib_name = (r.metadata or {}).get("library_name") or ""
+            lib_prefix = f"[{lib_name}] " if lib_name else ""
+            suffix = f"{lib_prefix}{r.path}" if (lib_prefix or r.path) else ""
+            lines.append(f"### 片段 {i}" + (f"：{suffix.strip()}" if suffix.strip() else ""))
             lines.append(r.content)
         blocks.append("\n\n".join(lines) + _truncation_note(len(kb_hits), kb_dropped))
 
@@ -1115,27 +1109,20 @@ async def _build_retrieval_context(student_message: str, user_id: int,
 
 async def _analyze_and_apply(user_message: str, ai_reply: str,
                               user_id: int,
-                              threshold: float = 0.9) -> dict:
+                              threshold: float = 0.9,
+                              library_id: Optional[str] = None) -> dict:
     """
     调用图谱分析器分析对话 → 分类建议 → 自动应用高置信度建议。
 
     ★ 自己创建并管理 KnowledgeGraph 生命周期，避免与调用方共享实例导致 use-after-close。
-
-    参数:
-        user_message: 用户最后一条消息
-        ai_reply:     AI 的最新回复
-        user_id:      当前用户 ID（内部创建独立的 kg 实例）
-        threshold:    自动应用建议的置信度阈值（默认 0.9）
-
-    返回: {"suggestions": [...], "applied": [...], "pending": [...]}
     """
     result = {"suggestions": [], "applied": [], "pending": []}
     kg = None
     try:
-        # 构造也必须在 try 内：本函数由 asyncio.create_task 火忘式调用，
-        # 在 try 外抛异常会变成 "Task exception was never retrieved"（只进 stderr，
-        # 不进 tutor.log、不进任何库），是排查时最难看见的一类失败。
-        kg = KnowledgeGraph(user_id=user_id)
+        if library_id is not None:
+            kg = KnowledgeGraph(user_id=user_id, library_id=library_id)
+        else:
+            kg = KnowledgeGraph(user_id=user_id)
         analyzer = GraphAnalyzer(kg)
         analysis = await analyzer.analyze_conversation(user_message, ai_reply)
         suggestions = analysis.get("suggestions", [])
@@ -1220,97 +1207,96 @@ async def _index_applied_nodes(applied_list: list[dict], user_id: int, kg) -> No
 #  对话处理入口
 # ══════════════════════════════════════════════════════════════════
 
+def _open_chat_kg(user_id: int, scope: Optional[RagLibraryScope]) -> KnowledgeGraph:
+    """按库作用域打开图谱实例，并绑定 actor_id / 检索库作用域 / read_only 供工具层消费。"""
+    if scope is None:
+        return KnowledgeGraph(user_id=user_id)
+    if scope.active_library_id is not None:
+        kg = KnowledgeGraph(user_id=scope.owner_id, library_id=scope.active_library_id)
+    else:
+        kg = KnowledgeGraph(user_id=scope.owner_id)
+    kg.actor_id = scope.actor_id
+    kg.rag_library_ids = scope.search_library_ids
+    kg.rag_library_names = dict(scope.library_name_map)
+    kg.read_only = scope.read_only_chat
+    return kg
+
+
 async def process_message(user_id: int, messages: list,
                         current_node: str = "",
                         kb: dict | None = None,
                         context_node_ids: list[str] | None = None,
-                        conv_id: str | None = None) -> tuple[str, dict]:
+                        conv_id: str | None = None,
+                        scope: Optional[RagLibraryScope] = None) -> tuple[str, dict]:
     """
     处理一条学生消息。
-
-    参数:
-        user_id:      数据库用户 ID（从 JWT 解析）
-        messages:     对话历史。**有 `conv_id` 时只取最后一条 user**，其余从库里读
-                      （服务端权威，见 `_resolve_history`）；无 `conv_id` 才整份采信
-        current_node: 当前教学位置的知识点 ID
-        kb:           知识库上下文范围（选中的文件/文件夹）；收窄检索 + 整篇注入
-        context_node_ids: 用户选中的知识点 ID 列表（整篇注入）
-        conv_id:      前端对话 ID（服务端据此读历史 + 落库 + 关联 agent_runs）
-
-    返回:
-        (AI回复文本, 图谱分析结果)
-
-    注意：
-        图谱分析（_analyze_and_apply）作为后台任务异步执行，
-        不阻塞对话回复的返回，避免前端等待超时。
     """
-    kg = KnowledgeGraph(user_id=user_id)
+    actor_id = scope.actor_id if scope is not None else user_id
+    read_only = bool(scope.read_only_chat) if scope is not None else False
+    active_lib = scope.active_library_id if scope is not None else None
+    kg = _open_chat_kg(user_id, scope)
 
     try:
-        # 0. 历史归属（P0-1）：服务端权威，客户端只贡献"本轮提问"这一条
-        messages = _resolve_history(user_id, conv_id, messages)
+        # 0. 历史归属（P0-1）：服务端权威，按实际提问者 actor_id 隔离
+        messages = _resolve_history(actor_id, conv_id, messages)
 
-        # 1. 判分（与 /chat/stream **同序**，2026-09-30 对齐）：
-        #    判分先跑（会改小节状态：通过 / 降级 / attempts），再建提示词，
-        #    这样学习块里的清单/起点反映的是**判分后**的最新状态。
-        auto_grade_note = await auto_grade_pending(kg, _last_user_text(messages))
+        # 1. 判分 & 回合计划：他人库只读对话强制跳过判分与学习态，锁定正白名单工具
+        if read_only:
+            auto_grade_note = ""
+            focus_node = kg.get_node(current_node) if current_node else None
+            learn_kind = ""
+            learn_target = None
+            plan = plan_for_read_only_chat()
+        else:
+            auto_grade_note = await auto_grade_pending(kg, _last_user_text(messages))
+            focus_node = kg.get_node(current_node) if current_node else None
+            learn_kind = learn_mode_kind(kg, focus_node, messages)
+            learn_target = (learn_target_section(kg, focus_node)
+                            if learn_kind == "normal" else None)
+            plan = plan_for_learn(learn_kind, (learn_target or {}).get("action", ""))
 
-        # 2. 回合计划（2026-10-31，架构审查 §4）：学习模式 → 工具子集 / 禁调 / 收尾形态。
-        #    **必须先算 plan 再建提示词**：提示词里的「工具调用指南」要按同一份子集裁，
-        #    否则又变成"提示词教它调一个它拿不到的工具"（2026-09-15 MCP 双源漂移同款）。
-        focus_node = kg.get_node(current_node) if current_node else None
-        learn_kind = learn_mode_kind(kg, focus_node, messages)
-        learn_target = (learn_target_section(kg, focus_node)
-                        if learn_kind == "normal" else None)
-        plan = plan_for_learn(learn_kind, (learn_target or {}).get("action", ""))
-
-        # 3. 构建系统提示词（含图谱上下文 + RAG + 工具能力）
-        #    本轮提问自己取（不依赖提示词组装的返回值）：落库与图谱分析用的是
-        #    **同一份** resolve 后的历史，而不是某个内部函数的附带产物。
+        # 3. 构建系统提示词
+        prompt_extra = {"scope": scope} if scope is not None else {}
         system_prompt, _ = await _build_system_prompt(
             messages, kg, inject_tools=True, current_node=current_node, kb=kb,
             context_node_ids=context_node_ids,
             tool_specs=specs_for_plan(plan),
+            **prompt_extra,
         )
         last_user_msg = _last_user_text(messages)
         if auto_grade_note:
             system_prompt = f"{system_prompt}\n\n{auto_grade_note}"
 
-        # 4. 发送前守卫：清理较早工具结果 + 历史超预算时分层压缩（统计由守卫内部记日志）
+        # 4. 发送前守卫
         messages, _ = trim_history_to_budget(system_prompt, messages)
 
-        # 5. Agent 主循环：LLM ↔ 工具 多轮串联，直到自然给出最终回复
-        #    ★ 传 user_id：即使无 SSE 订阅，运行记录也写入 agent_runs（默认可观测）
-        #    ★ 传 NullSink（A2-2）：本路径不消费事件 → **显式**声明"不推"，
-        #      而不是塞一个没人消费的 Queue（半吊子写法）。请求内事件**不得**走
-        #      event_bus 的 per-user 广播队列 —— 常驻长连接 /knowledge/events 会抢走
-        #      并丢弃它们，还会污染通知流（见 core/agent/events.py）。
-        #      事件数经 emitter 记入 agent_runs.events_written（"回复送到前端没有"的观测口径）。
-        #    ★ 学习模式开场轮 → plan 里已经"一个工具都不发"，no_tools 保留同义
-        # B2：把"本轮该处理的小节"绑进学习会话，工具层据此**硬拒越级记账**
-        if learn_kind == "normal":
-            _stash_learn_target(kg, focus_node, target=learn_target)
-        # 出题同意（2026-09-30）：学生没明确同意时，`quiz_generate` 会被服务端拒掉
-        _stash_quiz_consent(kg, messages)
+        # 5. Agent 主循环（user_id 传 actor_id，确保 LLM 计费与 agent_runs 归属提问者）
+        if not read_only:
+            if learn_kind == "normal":
+                _stash_learn_target(kg, focus_node, target=learn_target)
+            _stash_quiz_consent(kg, messages)
         result = await run_agent_loop(
-            system_prompt, messages, kg=kg, user_id=user_id,
+            system_prompt, messages, kg=kg, user_id=actor_id,
             event_sink=NullSink(),
-            no_tools=learn_kind == "opener",
+            no_tools=(not read_only and learn_kind == "opener"),
             plan=plan, conv_id=conv_id,
         )
         reply = result.text
 
-        # B1 出题兜底（2026-09-30）：学习模式后续轮，模型没调 quiz_generate 就由后端补一道
-        # —— 学生不必因为模型的手滑而干等（真机：连着两轮口头承诺，一次工具都没调）
-        ensure_section_quiz_scheduled(kg, result)
+        if not read_only:
+            ensure_section_quiz_scheduled(kg, result)
 
-        # 回合落库（P0-1）：服务端权威 → 历史由这一处写，前端 sync 不再是写入口
-        _persist_turn(user_id, conv_id, last_user_msg, result)
+        # 回合落库（归属提问者 actor_id）
+        _persist_turn(actor_id, conv_id, last_user_msg, result)
 
-        # 5. 图谱分析作为后台任务执行，不阻塞对话回复
-        #    ★ 传入 user_id 而非 kg 实例，让 _analyze_and_apply 自己管理 kg 生命周期
-        #    ★ runtime.spawn 保强引用（裸 create_task 的返回值没人持有，可能被 GC 掉）
-        runtime.spawn(_analyze_and_apply(last_user_msg, reply, user_id))
+        # 图谱分析作为后台任务（仅自有库对话触发，并透传 active_lib）
+        if not read_only:
+            if active_lib is not None:
+                runtime.spawn(
+                    _analyze_and_apply(last_user_msg, reply, actor_id, library_id=active_lib)
+                )
+            else:
+                runtime.spawn(_analyze_and_apply(last_user_msg, reply, actor_id))
 
     except Exception as e:
         error_msg = str(e)
@@ -1320,8 +1306,6 @@ async def process_message(user_id: int, messages: list,
         kg.close()
         return error_msg, {"suggestions": [], "applied": [], "pending": []}
 
-    # ★ 修复：_analyze_and_apply 传入 user_id，让它自己管理 kg 生命周期。
-    # 此处的 kg 在 run_agent_loop 结束后已无后续操作，可安全关闭。
     kg.close()
     return reply, {"suggestions": [], "applied": [], "pending": []}
 
@@ -1337,101 +1321,83 @@ async def process_message_stream(
     kb: dict | None = None,
     context_node_ids: list[str] | None = None,
     conv_id: str | None = None,
+    scope: Optional[RagLibraryScope] = None,
 ) -> AsyncGenerator[str, None]:
     """
     统一 SSE 流（方案 B）：run_agent_loop 为主答案生成器，
     循环内的事件（thinking/tool_start/tool_result/text_delta）实时推到前端。
-
-    架构：
-      1. 建**本请求私有队列**（event_queue），启动 agent_loop 作为 asyncio.Task
-         （事件直投该队列，不经 event_bus 的 per-user 队列）
-      2. 同时消费该队列 → 转 SSE yield
-      3. agent_loop 完成后做图谱分析 + trace 落盘 + graph_updated 事件（走全局广播）
-      4. yield [DONE]
-
-    ⚠️ 队列必须私有：per-user 队列是**两个消费者共享**的（本函数 + 常驻长连接
-    /knowledge/events），共享时 text_delta 会被长连接抢走并丢弃 → 前端拿到空流。
-    详见 core/agent/events.py 的说明（2026-09-26 故障根因）。
-
-    向后兼容：旧前端收到 {"token": "..."} 仍正常（text_delta 事件转 token 格式）。
     """
-    kg = KnowledgeGraph(user_id=user_id)
+    actor_id = scope.actor_id if scope is not None else user_id
+    read_only = bool(scope.read_only_chat) if scope is not None else False
+    active_lib = scope.active_library_id if scope is not None else None
+    kg = _open_chat_kg(user_id, scope)
     agent_task: asyncio.Task | None = None
     try:
-        # 0. 历史归属（P0-1）：服务端权威，客户端只贡献"本轮提问"这一条
-        messages = _resolve_history(user_id, conv_id, messages)
+        # 0. 历史归属（按实际提问者 actor_id）
+        messages = _resolve_history(actor_id, conv_id, messages)
 
-        # ★ 判分必须**先于**提示词构建（2026-09-30 时序修正）：
-        #   判分会改小节状态（通过 / 降级 / attempts），而学习块是从状态**现算**的 ——
-        #   原先"先建提示词再判分"会让同一轮里的清单是**旧状态**（刚降级的节还写着
-        #   "已懂（待出题验证）"），与"状态权威：只看上面的清单"自相矛盾。
-        auto_grade_note = await auto_grade_pending(kg, _last_user_text(messages))
+        # 判分与回合计划：他人库只读对话强制跳过判分与学习态，锁定正白名单工具
+        if read_only:
+            auto_grade_note = ""
+            focus_node = kg.get_node(current_node) if current_node else None
+            learn_kind = ""
+            learn_target = None
+            plan = plan_for_read_only_chat()
+        else:
+            auto_grade_note = await auto_grade_pending(kg, _last_user_text(messages))
+            focus_node = kg.get_node(current_node) if current_node else None
+            learn_kind = learn_mode_kind(kg, focus_node, messages)
+            learn_target = (learn_target_section(kg, focus_node)
+                            if learn_kind == "normal" else None)
+            plan = plan_for_learn(learn_kind, (learn_target or {}).get("action", ""))
 
-        # 回合计划（与非流式路径同序同源，见 process_message 步骤 2）：
-        # plan 的 `specs` 决定提示词里的工具指南，`tools` 决定循环发哪些工具。
-        focus_node = kg.get_node(current_node) if current_node else None
-        learn_kind = learn_mode_kind(kg, focus_node, messages)
-        learn_target = (learn_target_section(kg, focus_node)
-                        if learn_kind == "normal" else None)
-        plan = plan_for_learn(learn_kind, (learn_target or {}).get("action", ""))
-
+        prompt_extra = {"scope": scope} if scope is not None else {}
         tool_prompt, _ = await _build_system_prompt(
             messages, kg, inject_tools=True,
             current_node=current_node, kb=kb,
             context_node_ids=context_node_ids,
             tool_specs=specs_for_plan(plan),
+            **prompt_extra,
         )
-        # 本轮提问自己取（理由同非流式路径）：落库与图谱分析共用同一份 resolve 结果
         last_user_msg = _last_user_text(messages)
 
-        # 判分结果作为**后置**块注入：它描述的是"本轮刚发生的事"，放最后最醒目
-        # （同时规避老接口对多条 system 消息支持不确定的问题）。
         if auto_grade_note:
             tool_prompt = f"{tool_prompt}\n\n{auto_grade_note}"
 
-        # 发送前守卫：清理较早工具结果 + 历史超预算时分层压缩（统计由守卫内部记日志）
         messages, _ = trim_history_to_budget(tool_prompt, messages)
 
-        # 本请求私有事件队列：先建队列再起 agent，agent 的第一个事件不会丢；
-        # 且不占用 per-user 广播队列（否则常驻长连接会抢走 text_delta）
         event_queue: asyncio.Queue = asyncio.Queue()
-        # B2：把"本轮该处理的小节"绑进学习会话，工具层据此**硬拒越级记账**
-        if learn_kind == "normal":
-            _stash_learn_target(kg, focus_node, target=learn_target)
-        # 出题同意（2026-09-30）：学生没明确同意时，`quiz_generate` 会被服务端拒掉
-        _stash_quiz_consent(kg, messages)
+        if not read_only:
+            if learn_kind == "normal":
+                _stash_learn_target(kg, focus_node, target=learn_target)
+            _stash_quiz_consent(kg, messages)
         agent_task = asyncio.create_task(
             run_agent_loop(
-                tool_prompt, messages, kg=kg, user_id=user_id, event_queue=event_queue,
-                no_tools=learn_kind == "opener",
+                tool_prompt, messages, kg=kg, user_id=actor_id, event_queue=event_queue,
+                no_tools=(not read_only and learn_kind == "opener"),
                 plan=plan, conv_id=conv_id,
             )
         )
 
-        # 消费本请求私有队列 → SSE
         async for sse_data in _consume_agent_events(event_queue, agent_task):
             yield sse_data
 
-        # 获取 agent 结果（运行记录已由 run_agent_loop 内部写入 agent_runs，无需再 save_trace）
         result = await agent_task
 
-        # B1 出题兜底（2026-09-30）：学习模式后续轮，模型没调 quiz_generate 就由后端补一道
-        # —— 学生不必因为模型的手滑而干等（真机：连着两轮口头承诺，一次工具都没调）
-        ensure_section_quiz_scheduled(kg, result)
+        if not read_only:
+            ensure_section_quiz_scheduled(kg, result)
 
-        # 回合落库（P0-1）：服务端权威 → 历史由这一处写，前端 sync 不再是写入口
-        _persist_turn(user_id, conv_id, last_user_msg, result)
+        _persist_turn(actor_id, conv_id, last_user_msg, result)
 
-        # 图谱分析（复用现有逻辑）
-        # P2-4（2026-10-11）：改为 **fire-and-forget**（与非流式路径 `:963` 一致）。
-        # 原先这里 `await`：正文早已推完，但"回答结束"的判定被这一次额外 LLM 调用
-        # （`graph_analyze`）拖后 —— 体感是"答完了还在转圈"，且把一次 LLM 成本压在
-        # 每轮请求的尾延迟上。`_analyze_and_apply` 自己创建/关闭 kg（不共享本函数的实例），
-        # 所以放在 `finally: kg.close()` 之后跑也安全。
-        if last_user_msg and result.text:
-            runtime.spawn(_analyze_and_apply(last_user_msg, result.text, user_id))
-
-        broadcast(GRAPH_UPDATED)
+        if not read_only:
+            if last_user_msg and result.text:
+                if active_lib is not None:
+                    runtime.spawn(
+                        _analyze_and_apply(last_user_msg, result.text, actor_id, library_id=active_lib)
+                    )
+                else:
+                    runtime.spawn(_analyze_and_apply(last_user_msg, result.text, actor_id))
+            broadcast(GRAPH_UPDATED)
 
         # 冗余兜底帧：正文已改为**逐 token 流式**下发（llm/stream.py，2026-10-10），
         # 但"一片都没收到"仍可能发生（模型无正文 / 网关不支持流 → loop 只补一帧整段）；

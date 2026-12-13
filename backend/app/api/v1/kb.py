@@ -35,7 +35,7 @@ import logging
 import mimetypes
 from datetime import datetime
 from urllib.parse import quote
-from fastapi import (APIRouter, Depends, HTTPException, Query, UploadFile, File,
+from fastapi import (APIRouter, Depends, Header, HTTPException, Query, UploadFile, File,
                      Body)
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
@@ -48,6 +48,8 @@ from app.core.library_access import (
     resolve_library_access,
     unwrap_library_ctx,
 )
+from app.core.library_store import library_store
+from app.core.rag_scope import normalize_library_id, resolve_rag_scope
 from app.core.event_bus import GRAPH_UPDATED, KB_UPDATED, notify
 from app.core.error_codes import ErrorCode
 from app.core.kb.bili import login as bili_login
@@ -615,29 +617,52 @@ async def search(
     q: str = Query(..., min_length=1, description="查询文本"),
     node_id: int | None = Query(None, description="限定检索的文件节点范围"),
     top_k: int = Query(5, ge=1, le=20),
-    user_id: LibraryContext = Depends(require_library_access("read")),
+    library_id: Optional[str] = Query(default=None, description="限定知识库 ID"),
+    cross_library: bool = Query(default=False, description="是否跨当前用户全部自有库联合检索"),
+    x_library_id: Optional[str] = Header(default=None, alias="X-Library-Id"),
+    user_id: int = Depends(get_current_user),
 ):
     """
-    在目录范围内语义检索文档片段。
-
-    传 node_id=文件夹 → 递归收集该文件夹下所有文件再检索
-                         （文件夹里没有文件 → 返回空，**不是**退化成全库检索）
-    传 node_id=文件   → 只检索该文件
-    不传 node_id      → 检索该用户（或当前知识库）全部上传文档
-
-    「空范围」是合法结果而不是"没传范围"：用户点进一个还没传文件的文件夹，
-    期待的是"这里还没有资料"，不是"那就把别的文件夹的资料端上来"。
+    在目录与知识库作用域内语义检索文档片段（支持单库与跨自有库联合检索）。
     """
-    ctx = unwrap_library_ctx(user_id)
+    eff_lib = normalize_library_id(library_id, x_library_id)
+    eff_cross = cross_library if isinstance(cross_library, bool) else False
+    scope = resolve_rag_scope(
+        actor_id=user_id,
+        library_id=eff_lib,
+        cross_library=eff_cross,
+        store=library_store,
+    )
     try:
+        if scope.search_library_ids is not None:
+            lib_files = kb_manager.list_libraries_file_ids(
+                scope.owner_id, scope.search_library_ids
+            )
+            if node_id is not None:
+                collected = kb_manager.collect_files(scope.owner_id, node_id)
+                lib_set = set(lib_files)
+                node_ids = [f for f in collected if f in lib_set]
+            else:
+                node_ids = lib_files
+            results = await kb_manager.search(
+                scope.owner_id, q, node_ids=node_ids, top_k=top_k,
+                unscoped=(node_id is None),
+            )
+            file_lib_map = kb_manager.file_library_map(
+                scope.owner_id,
+                [int(r["node_id"]) for r in results if r.get("node_id") is not None],
+            )
+            for item in results:
+                nid = item.get("node_id")
+                lid = file_lib_map.get(int(nid), "") if nid is not None else ""
+                item["library_id"] = lid
+                item["library_name"] = scope.library_name_map.get(lid, "")
+            return {"results": results}
+
         node_ids = None
         if node_id is not None:
-            node_ids = kb_manager.collect_files(
-                ctx.owner_id, node_id, library_id=ctx.library_id
-            )
-        elif ctx.library_id is not None:
-            node_ids = kb_manager.list_library_file_ids(ctx.owner_id, ctx.library_id)
-        results = await kb_manager.search(ctx.owner_id, q, node_ids=node_ids, top_k=top_k)
+            node_ids = kb_manager.collect_files(scope.owner_id, node_id)
+        results = await kb_manager.search(scope.owner_id, q, node_ids=node_ids, top_k=top_k)
         return {"results": results}
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"检索失败: {str(e)}")

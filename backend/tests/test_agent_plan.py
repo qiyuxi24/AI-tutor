@@ -8,8 +8,8 @@
    学习模式会默默看不到它，只有这条断言能拦住。
 """
 from app.core.agent.plan import (
-    LEARN_TOOLSETS, NON_LEARN_TOOLS, TurnPlan,
-    plan_for_learn, specs_for_plan, tools_for_plan,
+    LEARN_TOOLSETS, NON_LEARN_TOOLS, READ_ONLY_CHAT_TOOLS, TurnPlan,
+    plan_for_learn, plan_for_read_only_chat, specs_for_plan, tools_for_plan,
 )
 from app.core.agent_tools import KG_TOOLS
 from app.core.agent_tools.registry import build_tools_prompt
@@ -112,3 +112,19 @@ def test_tool_guidance_follows_plan():
     assert "### `quiz_generate`" in guide
     assert "### `add_knowledge_node`" not in guide
     assert len(subset) < len(full)
+
+
+def test_read_only_chat_plan_contains_only_allowlisted_read_tools():
+    """他人知识库只读对话计划只能包含正白名单只读工具，绝不含任何写工具或掌握度快照。"""
+    p = plan_for_read_only_chat()
+    assert p.allowed_tools == READ_ONLY_CHAT_TOOLS
+    assert p.label == "chat:read_only"
+    names = {t["function"]["name"] for t in tools_for_plan(p)}
+    assert names <= set(READ_ONLY_CHAT_TOOLS)
+    assert "rag_search" in names
+    for forbidden in (
+        "add_knowledge_node", "update_node_content", "update_mastery",
+        "delete_node", "add_edge", "update_user_profile",
+        "quiz_generate", "grade_answer", "mark_section_understood", "kg_snapshot",
+    ):
+        assert forbidden not in names
