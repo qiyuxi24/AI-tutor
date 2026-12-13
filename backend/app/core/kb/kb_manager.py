@@ -616,7 +616,7 @@ class KbManager:
                 deleted_chunks = self._get_vec_store(user_id).delete_docs_chunks(user_id, file_ids)
             whoosh_dir = self.data_dir / str(user_id) / "whoosh_index"
             if user_id in self._sparse or whoosh_dir.exists():
-                self._get_sparse(user_id).delete_chunks(file_ids)
+                self._get_sparse(user_id).delete_chunks(file_ids, raise_on_error=True)
         for nid, ext in raw_files:
             if ext:
                 self._raw_path(user_id, nid, ext).unlink(missing_ok=True)

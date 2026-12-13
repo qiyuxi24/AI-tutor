@@ -26,11 +26,18 @@ ACCESS_TOKEN_EXPIRE_MINUTES = settings.access_token_expire_minutes
 
 
 def verify_password(plain_password: str, hashed_password: str) -> bool:
-    """验证明文密码与哈希是否匹配"""
-    return bcrypt.checkpw(
-        plain_password.encode("utf-8"),
-        hashed_password.encode("utf-8") if isinstance(hashed_password, str) else hashed_password,
-    )
+    """验证明文密码与哈希是否匹配；锁定占位符（如 `!LOCKED!`）或非法盐安全返回 False。"""
+    if not hashed_password:
+        return False
+    if isinstance(hashed_password, str) and hashed_password.startswith("!"):
+        return False
+    try:
+        return bcrypt.checkpw(
+            plain_password.encode("utf-8"),
+            hashed_password.encode("utf-8") if isinstance(hashed_password, str) else hashed_password,
+        )
+    except ValueError:
+        return False
 
 
 def get_password_hash(password: str) -> str:

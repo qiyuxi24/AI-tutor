@@ -27,6 +27,7 @@ bigram 切分（对中文检索友好），英文走词干化，兼顾中英文�
 
 import logging
 import re
+import threading
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -97,6 +98,20 @@ def _make_schema(text_ids: bool = False) -> Schema:
 # kb 通路 schema（NUMERIC 主键，与存量索引一致）
 _SCHEMA = _make_schema()
 
+# 进程级按索引目录可重入锁：串行化同一目录的 whoosh IndexWriter，防止并发写撞 LockError
+_DIR_LOCKS_GUARD = threading.Lock()
+_DIR_LOCKS: dict[str, threading.RLock] = {}
+
+
+def _dir_lock(index_dir: Path) -> threading.RLock:
+    key = str(Path(index_dir).resolve())
+    with _DIR_LOCKS_GUARD:
+        lock = _DIR_LOCKS.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _DIR_LOCKS[key] = lock
+        return lock
+
 
 class SparseIndex:
     """
@@ -110,8 +125,10 @@ class SparseIndex:
         self.data_dir = Path(data_dir)
         self.index_dir = self.data_dir / "whoosh_index"
         self.index_dir.mkdir(parents=True, exist_ok=True)
+        self._lock = _dir_lock(self.index_dir)
         self._text_ids = text_ids
-        self._ix = self._open_or_create()
+        with self._lock:
+            self._ix = self._open_or_create()
         # 以索引自带 schema 为准（老 kb 索引是 NUMERIC，被常量覆盖会导致词条编码不匹配 → 静默查不到）
         self._schema = self._ix.schema
         self._has_node_name = "node_name" in self._schema.names()
@@ -145,11 +162,16 @@ class SparseIndex:
         return fields
 
     def close(self) -> None:
-        try:
-            self.flush()
-            self._ix.close()
-        except Exception as e:  # pragma: no cover - 关闭异常不影响主流程
-            logger.debug(f"whoosh 索引关闭异常: {e}")
+        with self._lock:
+            try:
+                self.flush()
+            except Exception as e:  # pragma: no cover - 关闭异常不影响主流程
+                logger.debug(f"whoosh 索引 flush 异常: {e}")
+                self.cancel_deferred()
+            try:
+                self._ix.close()
+            except Exception as e:  # pragma: no cover - 关闭异常不影响主流程
+                logger.debug(f"whoosh 索引关闭异常: {e}")
 
     # ────────────────────────────────────────────
     #  延迟提交（批量模式，大幅降低 commit 次数）
@@ -162,17 +184,38 @@ class SparseIndex:
 
         注意：不调用 begin_deferred 时行为不变（每次操作独立提交）。
         """
-        if self._pending is None:
-            self._pending = self._ix.writer()
+        with self._lock:
+            if self._pending is None:
+                self._pending = self._ix.writer()
 
     def is_deferred(self) -> bool:
         return self._pending is not None
 
     def flush(self) -> None:
         """提交并退出延迟提交模式（无 pending 时为空操作）"""
-        if self._pending is not None:
-            self._pending.commit()
-            self._pending = None
+        with self._lock:
+            if self._pending is not None:
+                writer = self._pending
+                self._pending = None
+                try:
+                    writer.commit()
+                except Exception:
+                    try:
+                        writer.cancel()
+                    except Exception:
+                        pass
+                    raise
+
+    def cancel_deferred(self) -> None:
+        """中止并释放延迟 writer（异常回滚时确保释放 whoosh 写锁）。"""
+        with self._lock:
+            if self._pending is not None:
+                writer = self._pending
+                self._pending = None
+                try:
+                    writer.cancel()
+                except Exception:
+                    pass
 
     def _writer(self):
         """
@@ -203,72 +246,117 @@ class SparseIndex:
         返回结果通过 whoosh 唯一字段保证幂等：
         同一 chunk_id 再次写入会删除旧文档再插入新文档。
         """
-        writer = self._writer()
-        try:
-            writer.update_document(**self._doc_fields(
-                chunk_id, node_id, doc_id, chunk_index, heading, content, node_name,
-            ))
-            self._commit(writer)
-        except Exception as e:
-            logger.error(f"whoosh 写入片段失败 (chunk_id={chunk_id}): {e}")
-            if self._pending is None:
-                try:
-                    writer.cancel()
-                except Exception:
-                    pass
+        with self._lock:
+            writer = self._writer()
+            try:
+                writer.update_document(**self._doc_fields(
+                    chunk_id, node_id, doc_id, chunk_index, heading, content, node_name,
+                ))
+                self._commit(writer)
+            except Exception as e:
+                logger.error(f"whoosh 写入片段失败 (chunk_id={chunk_id}): {e}")
+                if self._pending is None:
+                    try:
+                        writer.cancel()
+                    except Exception:
+                        pass
 
-    def upsert_bulk(self, docs: list[dict]) -> None:
+    def upsert_bulk(self, docs: list[dict], *, raise_on_error: bool = False) -> None:
         """
         批量写入/更新多个片段（一次 writer、一次 commit，避免逐条 commit 的段合并开销）
 
         :param docs: [{chunk_id, node_id, doc_id, chunk_index, heading, content[, node_name]}, ...]
+        :param raise_on_error: True 时不静默吞异常（Fork/关键写路径使用，防静默漏建索引）
         """
         if not docs:
             return
-        writer = self._writer()
-        try:
-            for d in docs:
-                writer.update_document(**self._doc_fields(
-                    d["chunk_id"], d["node_id"], d["doc_id"], d["chunk_index"],
-                    d["heading"], d["content"], d.get("node_name"),
-                ))
-            self._commit(writer)
-        except Exception as e:
-            logger.error(f"whoosh 批量写入片段失败 ({len(docs)} 条): {e}")
-            if self._pending is None:
-                try:
-                    writer.cancel()
-                except Exception:
-                    pass
+        with self._lock:
+            writer = self._writer()
+            try:
+                for d in docs:
+                    writer.update_document(**self._doc_fields(
+                        d["chunk_id"], d["node_id"], d["doc_id"], d["chunk_index"],
+                        d["heading"], d["content"], d.get("node_name"),
+                    ))
+                self._commit(writer)
+            except Exception as e:
+                logger.error(f"whoosh 批量写入片段失败 ({len(docs)} 条): {e}")
+                if self._pending is None:
+                    try:
+                        writer.cancel()
+                    except Exception:
+                        pass
+                elif raise_on_error:
+                    self._pending = None
+                    try:
+                        writer.cancel()
+                    except Exception:
+                        pass
+                if raise_on_error:
+                    raise
 
-    def delete_node_chunks(self, node_id) -> None:
+    def delete_node_chunks(self, node_id, *, raise_on_error: bool = False) -> None:
         """删除某节点（kb 文件节点 / 图谱节点）的全部分块"""
-        writer = self._writer()
-        try:
-            writer.delete_by_query(Term("node_id", node_id))
-            self._commit(writer)
-        except Exception as e:
-            logger.error(f"whoosh 删除节点索引失败 (node_id={node_id}): {e}")
+        with self._lock:
+            writer = self._writer()
+            try:
+                writer.delete_by_query(Term("node_id", node_id))
+                self._commit(writer)
+            except Exception as e:
+                logger.error(f"whoosh 删除节点索引失败 (node_id={node_id}): {e}")
+                if self._pending is None:
+                    try:
+                        writer.cancel()
+                    except Exception:
+                        pass
+                elif raise_on_error:
+                    self._pending = None
+                    try:
+                        writer.cancel()
+                    except Exception:
+                        pass
+                if raise_on_error:
+                    raise
 
-    def delete_chunks(self, node_ids: list) -> None:
+    def delete_chunks(self, node_ids: list, *, raise_on_error: bool = False) -> None:
         """删除一批文件节点（含子节点）的全部分块"""
         if not node_ids:
             return
-        writer = self._writer()
-        try:
-            writer.delete_by_query(Or([Term("node_id", nid) for nid in node_ids]))
-            self._commit(writer)
-        except Exception as e:
-            logger.error(f"whoosh 批量删除索引失败: {e}")
+        with self._lock:
+            writer = self._writer()
+            try:
+                writer.delete_by_query(Or([Term("node_id", nid) for nid in node_ids]))
+                self._commit(writer)
+            except Exception as e:
+                logger.error(f"whoosh 批量删除索引失败: {e}")
+                if self._pending is None:
+                    try:
+                        writer.cancel()
+                    except Exception:
+                        pass
+                elif raise_on_error:
+                    self._pending = None
+                    try:
+                        writer.cancel()
+                    except Exception:
+                        pass
+                if raise_on_error:
+                    raise
 
     def clear_user(self) -> None:
         """清空当前用户索引（重建时调用）"""
-        writer = self._writer()
-        try:
-            writer.delete_by_query(Every("chunk_id"))  # 删除全部文档
-            self._commit(writer)
-        except Exception as e:
-            logger.error(f"whoosh 清空索引失败: {e}")
+        with self._lock:
+            writer = self._writer()
+            try:
+                writer.delete_by_query(Every("chunk_id"))  # 删除全部文档
+                self._commit(writer)
+            except Exception as e:
+                logger.error(f"whoosh 清空索引失败: {e}")
+                if self._pending is None:
+                    try:
+                        writer.cancel()
+                    except Exception:
+                        pass
 
     # ────────────────────────────────────────────
     #  检索

@@ -30,9 +30,10 @@ class DocVectorStore:
         self.data_dir = Path(data_dir)
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.db_path = self.data_dir / "rag.db"
-        self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
+        self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False, timeout=10.0)
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA journal_mode=WAL")
+        self._conn.execute("PRAGMA busy_timeout=10000")
         self._create_tables()
 
     def _create_tables(self) -> None:
@@ -112,6 +113,68 @@ class DocVectorStore:
                 "DELETE FROM doc_chunks WHERE user_id = ?", (user_id,)
             )
             return cur.rowcount
+
+    def export_docs_chunks(self, user_id: int, node_ids: list[int]) -> list[dict]:
+        """只读批量导出指定文件节点的全部分块（含 embedding IS NULL 的 BM25-only 块）。
+
+        按 500 条分批执行 IN 查询，规避 SQLite SQLITE_MAX_VARIABLE_NUMBER 限制。
+        """
+        if not node_ids:
+            return []
+        out: list[dict] = []
+        batch_size = 500
+        for i in range(0, len(node_ids), batch_size):
+            batch = [int(n) for n in node_ids[i:i + batch_size]]
+            marks = ",".join("?" * len(batch))
+            rows = self._conn.execute(
+                f"SELECT node_id, doc_id, chunk_index, content, heading, embedding "
+                f"FROM doc_chunks WHERE user_id = ? AND node_id IN ({marks}) "
+                f"ORDER BY node_id ASC, chunk_index ASC, id ASC",
+                [user_id, *batch],
+            ).fetchall()
+            for r in rows:
+                out.append({
+                    "node_id": int(r["node_id"]),
+                    "doc_id": int(r["doc_id"]),
+                    "chunk_index": int(r["chunk_index"]),
+                    "content": r["content"],
+                    "heading": r["heading"] or "",
+                    "embedding": r["embedding"],
+                })
+        return out
+
+    def import_chunks(self, user_id: int, rows: list[dict]) -> list[int]:
+        """单事务批量导入分块（Fork 零嵌入克隆用），返回与入参同序的新 chunk_id 列表。"""
+        if not rows:
+            return []
+        new_ids: list[int] = []
+        with self._conn:
+            for r in rows:
+                emb = r.get("embedding")
+                if emb is None:
+                    emb_json = None
+                elif isinstance(emb, str):
+                    emb_json = emb
+                else:
+                    emb_json = json.dumps(emb, ensure_ascii=False)
+                cur = self._conn.execute(
+                    """
+                    INSERT INTO doc_chunks (node_id, doc_id, chunk_index, content,
+                                            heading, embedding, user_id)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        int(r["node_id"]),
+                        int(r["doc_id"]),
+                        int(r.get("chunk_index") or 0),
+                        r["content"],
+                        r.get("heading") or "",
+                        emb_json,
+                        user_id,
+                    ),
+                )
+                new_ids.append(int(cur.lastrowid))
+        return new_ids
 
     # ────────────────────────────────────────────
     #  检索

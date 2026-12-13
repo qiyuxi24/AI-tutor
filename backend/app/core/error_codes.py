@@ -129,6 +129,7 @@ class ErrorCode:
     LIB_STUDY_REQUIRES_FORK = ("E-LIB-004", "他人知识库不可直接记录学习进度，请先 Fork 到自己名下")
     LIB_DELETE_LAST_DENIED  = ("E-LIB-005", "至少保留一个知识库，无法删除最后一个库")
     LIB_INVALID_OPERATION   = ("E-LIB-006", "无效的知识库操作")
+    LIB_FORK_FAILED         = ("E-LIB-007", "知识库 Fork 失败，请稍后重试")
 
     # ── 通用/系统层 (E-SYS) ──
     # 仅保留纯系统级错误（文件 I/O、未知异常等）

@@ -2,12 +2,136 @@
 import json
 import os
 import re
+import shutil
 import uuid
 from datetime import datetime
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
 from ._common import *  # noqa: F401,F403
+
+_CLONE_TEXT_EXTS = frozenset({".md", ".txt"})
+
+
+def clone_node_storage(
+    *,
+    src_nodes_dir: Path,
+    dst_nodes_dir: Path,
+    dst_uid: int,
+    node_id_map: dict[str, str],
+    doc_id_map: dict[int, int],
+    quiz_id_map: dict[int, int],
+    rewrite_text: Callable[[str], str],
+) -> None:
+    """深拷贝节点单文件 MD 与小节目录（收口于 core/kg/ 唯一磁盘布局拥有者）。
+
+    重写 manifest.json：
+    - 更新 `node_id` 为新节点 ID；
+    - 每节 `sources[*].doc_id` 经 `doc_id_map` 重映射（未命中丢弃、`chunk_id` 置 None）；
+    - 每节 `learn` 强制重置为 `new_learn_state()`（不拷贝原作者学习进度）；
+    - `manifest["quizzes"]` 中每项 `"id"` 经 `quiz_id_map` 重映射（未命中丢弃）。
+    """
+    if not node_id_map:
+        return
+    dst_nodes_dir.mkdir(parents=True, exist_ok=True)
+
+    def _remap_sources(raw_sources) -> list[dict]:
+        if isinstance(raw_sources, str):
+            try:
+                items = json.loads(raw_sources) if raw_sources else []
+            except (json.JSONDecodeError, TypeError):
+                items = []
+        elif isinstance(raw_sources, list):
+            items = raw_sources
+        else:
+            items = []
+        out: list[dict] = []
+        for entry in items:
+            if not isinstance(entry, dict):
+                continue
+            try:
+                old_doc_id = int(entry["doc_id"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            if old_doc_id not in doc_id_map:
+                continue
+            copied = dict(entry)
+            copied["doc_id"] = doc_id_map[old_doc_id]
+            copied["chunk_id"] = None
+            out.append(copied)
+        return out
+
+    for old_nid, new_nid in node_id_map.items():
+        # 单文件 MD
+        src_md = src_nodes_dir / f"{old_nid}.md"
+        if src_md.is_file():
+            text = src_md.read_text(encoding="utf-8")
+            (dst_nodes_dir / f"{new_nid}.md").write_text(
+                rewrite_text(text), encoding="utf-8"
+            )
+
+        # 小节目录
+        src_dir = src_nodes_dir / old_nid
+        if src_dir.is_dir():
+            dst_dir = dst_nodes_dir / new_nid
+            dst_dir.mkdir(parents=True, exist_ok=True)
+            for item in src_dir.iterdir():
+                if not item.is_file():
+                    continue
+                if item.name == "manifest.json" or item.name.startswith(".manifest."):
+                    continue
+                if item.suffix.lower() in _CLONE_TEXT_EXTS:
+                    text = item.read_text(encoding="utf-8")
+                    (dst_dir / item.name).write_text(
+                        rewrite_text(text), encoding="utf-8"
+                    )
+                else:
+                    shutil.copy2(item, dst_dir / item.name)
+
+            src_manifest_path = src_dir / "manifest.json"
+            if src_manifest_path.is_file():
+                try:
+                    manifest = json.loads(src_manifest_path.read_text(encoding="utf-8"))
+                except (json.JSONDecodeError, OSError, UnicodeDecodeError):
+                    manifest = None
+                if isinstance(manifest, dict):
+                    manifest = dict(manifest)
+                    manifest["node_id"] = new_nid
+                    new_sections: list[dict] = []
+                    for sec in manifest.get("sections") or []:
+                        if not isinstance(sec, dict):
+                            continue
+                        sec_copy = dict(sec)
+                        sec_copy["sources"] = _remap_sources(sec_copy.get("sources"))
+                        sec_copy["learn"] = new_learn_state()
+                        if "created_by" in sec_copy:
+                            sec_copy["created_by"] = dst_uid
+                        if "updated_by" in sec_copy:
+                            sec_copy["updated_by"] = dst_uid
+                        new_sections.append(sec_copy)
+                    manifest["sections"] = new_sections
+
+                    new_quizzes: list[dict] = []
+                    for qref in manifest.get("quizzes") or []:
+                        if not isinstance(qref, dict):
+                            continue
+                        try:
+                            old_qid_int = int(qref["id"])
+                        except (KeyError, TypeError, ValueError):
+                            continue
+                        if old_qid_int not in quiz_id_map:
+                            continue
+                        qref_copy = dict(qref)
+                        qref_copy["id"] = str(quiz_id_map[old_qid_int])
+                        new_quizzes.append(qref_copy)
+                    manifest["quizzes"] = new_quizzes
+
+                    tmp_path = dst_dir / f".manifest.{uuid.uuid4().hex}.tmp"
+                    tmp_path.write_text(
+                        json.dumps(manifest, ensure_ascii=False, indent=2),
+                        encoding="utf-8",
+                    )
+                    os.replace(tmp_path, dst_dir / "manifest.json")
 
 
 class _SectionsMixin:

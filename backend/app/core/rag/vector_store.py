@@ -94,6 +94,60 @@ class VectorStore:
             )
             return cur.rowcount
 
+    def export_nodes_chunks(self, user_id: int, node_ids: list[str]) -> list[dict]:
+        """只读批量导出指定图谱节点的全部向量分块（500 条分批 IN）。"""
+        if not node_ids:
+            return []
+        out: list[dict] = []
+        batch_size = 500
+        for i in range(0, len(node_ids), batch_size):
+            batch = [str(n) for n in node_ids[i:i + batch_size]]
+            marks = ",".join("?" * len(batch))
+            rows = self._conn.execute(
+                f"SELECT node_id, node_name, heading, content, chunk_index, embedding "
+                f"FROM chunks WHERE user_id = ? AND node_id IN ({marks}) "
+                f"ORDER BY node_id ASC, chunk_index ASC, id ASC",
+                [user_id, *batch],
+            ).fetchall()
+            for r in rows:
+                out.append({
+                    "node_id": str(r["node_id"]),
+                    "node_name": r["node_name"] or "",
+                    "heading": r["heading"] or "",
+                    "content": r["content"],
+                    "chunk_index": int(r["chunk_index"]),
+                    "embedding": r["embedding"],
+                })
+        return out
+
+    def import_chunks(self, user_id: int, rows: list[dict]) -> int:
+        """单事务批量导入图谱向量分块（Fork 零嵌入克隆用），返回写入条数。"""
+        if not rows:
+            return 0
+        payload = []
+        for r in rows:
+            emb = r["embedding"]
+            emb_json = emb if isinstance(emb, str) else json.dumps(emb, ensure_ascii=False)
+            payload.append((
+                str(r["node_id"]),
+                str(r.get("node_name") or ""),
+                str(r.get("heading") or ""),
+                r["content"],
+                int(r.get("chunk_index") or 0),
+                emb_json,
+                user_id,
+            ))
+        with self._conn:
+            self._conn.executemany(
+                """
+                INSERT INTO chunks (node_id, node_name, heading, content,
+                                    chunk_index, embedding, user_id)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                payload,
+            )
+        return len(payload)
+
     # ────────────────────────────────────────────
     #  检索
     # ────────────────────────────────────────────
