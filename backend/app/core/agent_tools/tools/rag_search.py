@@ -33,17 +33,27 @@ def _run_async(coro) -> object:
 
 def rag_search(query: str, source: str = "all",
                top_k: int = 3, user_id: Optional[int] = None,
-               hops: int = 0) -> str:
+               hops: int = 0,
+               *,
+               actor_id: Optional[int] = None,
+               library_id: Optional[str] = None,
+               library_ids: Optional[list[str]] = None,
+               library_name_map: Optional[dict[str, str]] = None,
+               read_only: bool = False) -> str:
     """
     RAG 检索工具（MCP 风格）：检索知识图谱 / 知识库，返回相关片段供 LLM 使用。
 
     参数:
-        query:   要检索的内容（学生当前话题或子问题）
-        source:  检索来源 'graph'（知识图谱）/'kb'（上传知识库）/'all'（全部）
-        top_k:   返回条数（1~5）
-        user_id: 用户 ID（从 kg 传入；None 时无法检索，返回友好提示）
-        hops:    图谱扩跳深度（0~3，默认 0）。>0 时沿 prerequisite 边回溯，
-                 额外补出与当前话题**语义不相似、但必须先学过**的前置知识点。
+        query:            要检索的内容（学生当前话题或子问题）
+        source:           检索来源 'graph'（知识图谱）/'kb'（上传知识库）/'all'（全部）
+        top_k:            返回条数（1~5）
+        user_id:          存储归属用户 ID（owner_id；None 时无法检索）
+        hops:             图谱扩跳深度（0~3，默认 0）
+        actor_id:         实际提问者 ID（用于读取 usage_mode 与 HyDE 计费；缺省回落 user_id）
+        library_id:       当前活动知识库 ID（可选）
+        library_ids:      允许检索的知识库 ID 列表（None=老兼容不限）
+        library_name_map: `library_id -> library_name` 映射（用于标注 `[库名]` 出处）
+        read_only:        True 表示只读对话（跳过引用计数写入）
 
     返回:
         格式化的检索结果文本；检索失败或为空时返回友好提示（不抛异常，让 LLM 直接使用）。
@@ -63,17 +73,10 @@ def rag_search(query: str, source: str = "all",
 
     from app.core.rag_pipeline import pipeline, RagContext
 
-    # 商用模式过滤同样作用于 agent 工具检索（usage_mode 唯一入口，读不到回退 personal）
+    # 商用模式过滤按实际提问者 actor_id 判定（不读原作者画像），读不到回退 personal
     from app.core.profile import get_usage_mode
-    mode = get_usage_mode(user_id)
+    mode = get_usage_mode(actor_id or user_id)
 
-    # 源选择与检索范围是两个正交维度，各归其位：
-    #   sources 只表达"选哪些源"（None = 全部已注册源）
-    #   kb      只表达"在哪些文件里找"（此处不限范围 → None，检索该用户全部上传资料）
-    # "知识库源要不要参与"由源自证（KbRagSource.should_query 查有无已索引资料），
-    # 不再由本函数构造 ctx.kb 决定 —— 所以 source="all"（PARAMETERS 的默认值）
-    # 天然包含知识库，不需要任何特判（曾经就是缺了这个特判，模型用默认参数检索时
-    # 知识库源整源缺席，上传的资料永远拿不到）。
     if source == "graph":
         sources = {"graph"}
     elif source == "kb":
@@ -81,8 +84,19 @@ def rag_search(query: str, source: str = "all",
     else:
         sources = None
 
-    ctx = RagContext(user_id=user_id, query=query, top_k=top_k, sources=sources,
-                     mode=mode, metadata={"graph_hops": hops})
+    ctx = RagContext(
+        user_id=user_id,
+        query=query,
+        top_k=top_k,
+        sources=sources,
+        mode=mode,
+        metadata={"graph_hops": hops},
+        actor_id=actor_id,
+        library_id=library_id,
+        library_ids=library_ids,
+        library_name_map=dict(library_name_map or {}),
+        read_only=read_only,
+    )
     hits = _run_async(pipeline.run(ctx))
 
     # 不再按 h.source 二次过滤：源选择已由 ctx.sources 在管道内完成（单一事实源）。
@@ -91,7 +105,10 @@ def rag_search(query: str, source: str = "all",
 
     lines = []
     for i, h in enumerate(hits, 1):
+        lib_name = (h.metadata or {}).get("library_name") or ""
         header = f"[{i}] 来源:{h.source}"
+        if lib_name:
+            header += f" | [{lib_name}]"
         if h.path:
             header += f" | 出处:{h.path}"
         lines.append(header)
@@ -128,9 +145,25 @@ GUIDANCE = """
 
 
 def handler(args, kg) -> str:
-    return rag_search(args.get("query", ""), source=args.get("source", "all"),
-                      top_k=int(args.get("top_k", 3)), user_id=kg.user_id,
-                      hops=int(args.get("hops", 0) or 0))
+    lib_id = getattr(kg, "library_id", None)
+    lib_ids = getattr(kg, "rag_library_ids", None)
+    if lib_ids is None and lib_id is not None:
+        lib_ids = [lib_id]
+    lib_names = getattr(kg, "rag_library_names", None) or {}
+    actor_id = getattr(kg, "actor_id", None)
+    read_only = bool(getattr(kg, "read_only", False))
+    return rag_search(
+        args.get("query", ""),
+        source=args.get("source", "all"),
+        top_k=int(args.get("top_k", 3)),
+        user_id=kg.user_id,
+        hops=int(args.get("hops", 0) or 0),
+        actor_id=actor_id,
+        library_id=lib_id,
+        library_ids=lib_ids,
+        library_name_map=lib_names,
+        read_only=read_only,
+    )
 
 
 SPEC = _spec("rag_search", DESCRIPTION, PARAMETERS, handler, guidance=GUIDANCE,

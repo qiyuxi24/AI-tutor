@@ -90,10 +90,10 @@ class RagPipeline:
         if not active:
             return []
 
-        # HyDE：假设答案当第二个 query（生成失败/未开 → 只有原 query）
+        # HyDE：假设答案当第二个 query（使用 actor_id 计费，防止他人库聊天扣原作者 LLM 额度）
         queries = [ctx.query]
         if query and settings.rag_hyde_enabled:
-            hypo = await hyde_query(ctx.query, ctx.user_id)
+            hypo = await hyde_query(ctx.query, ctx.actor_id or ctx.user_id)
             if hypo:
                 queries.append(hypo)
 

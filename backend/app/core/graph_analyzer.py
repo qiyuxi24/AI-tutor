@@ -142,7 +142,8 @@ JSON 格式如下：
 # 节点框架不可省（它就是「教学的唯一边界」）。
 
 
-def _render_graph_block(kg, nodes: list, edges: list, mode: str) -> str:
+def _render_graph_block(kg, nodes: list, edges: list, mode: str,
+                        hide_mastery: bool = False) -> str:
     """把（已选定的）节点/边渲染为注入文本。
 
     mode: preview（含摘要）/ compact（省摘要）/ overview（仅名称+标签）；
@@ -161,7 +162,10 @@ def _render_graph_block(kg, nodes: list, edges: list, mode: str) -> str:
             # 概览模式：仅 ID + 名称 + 标签（用于分析 LLM）
             node_lines.append(f"  [{n['id']}] {n['name']} (标签: {', '.join(n.get('tags', []))})")
             continue
-        line = f"  [{n['id']}] {n['name']} (掌握度:{n.get('mastery', 0)})"
+        if hide_mastery:
+            line = f"  [{n['id']}] {n['name']}"
+        else:
+            line = f"  [{n['id']}] {n['name']} (掌握度:{n.get('mastery', 0)})"
         pre = prereq.get(n["id"]) or []
         if pre:
             line += f" ← {'、'.join(pre)}"
@@ -226,7 +230,8 @@ def _scope_note(preview_dropped: bool, shown_n: int, total_n: int,
 def build_graph_context(kg, detailed: bool = False,
                         max_chars: int | None = None,
                         focus_node_id: str = "",
-                        focus_ids: list[str] | None = None) -> str:
+                        focus_ids: list[str] | None = None,
+                        hide_mastery: bool = False) -> str:
     """
     构造当前图谱的注入文本（独立函数，无需创建 GraphAnalyzer 实例）。
 
@@ -238,6 +243,7 @@ def build_graph_context(kg, detailed: bool = False,
         focus_ids:     **本次 query 的焦点节点**（P1-1，2026-10-11）：非空时切成
                        「全量骨架（定界，无摘要）+ 焦点邻域（带摘要）」两段。
                        为空 → 完全走旧路径（逐字符不变，保证"判不出焦点就退化为现状"）。
+        hide_mastery:  True=隐藏掌握度（他人知识库只读对话防泄密）
 
     返回:
         格式化的图谱信息字符串（节点列表 + 关系列表，超限时附展示范围说明）
@@ -257,9 +263,11 @@ def build_graph_context(kg, detailed: bool = False,
         ids = {n["id"] for n in nodes}
         focus = [f for f in focus_ids if f in ids]
         if focus:
-            return _render_focus_blocks(kg, nodes, edges, focus, cap)
+            return _render_focus_blocks(
+                kg, nodes, edges, focus, cap, hide_mastery=hide_mastery
+            )
 
-    text = _render_graph_block(kg, nodes, edges, mode)
+    text = _render_graph_block(kg, nodes, edges, mode, hide_mastery=hide_mastery)
     if not nodes or cap <= 0 or len(text) <= cap:
         return text
 
@@ -267,7 +275,9 @@ def build_graph_context(kg, detailed: bool = False,
     preview_dropped = False
     if detailed:
         preview_dropped, mode = True, "compact"
-        compact = _render_graph_block(kg, nodes, edges, mode) + _scope_note(
+        compact = _render_graph_block(
+            kg, nodes, edges, mode, hide_mastery=hide_mastery
+        ) + _scope_note(
             True, len(nodes), len(nodes), len(edges), len(edges))
         if len(compact) <= cap:
             logger.info(f"图谱注入降级: 省节点摘要（{len(nodes)} 节点、{len(compact)} 字符，上限 {cap}）")
@@ -280,7 +290,9 @@ def build_graph_context(kg, detailed: bool = False,
     def render(k: int) -> str:
         shown = ordered[:k]
         visible = _visible_edges(shown, edges)
-        return _render_graph_block(kg, shown, visible, mode) + _scope_note(
+        return _render_graph_block(
+            kg, shown, visible, mode, hide_mastery=hide_mastery
+        ) + _scope_note(
             preview_dropped, k, len(nodes), len(visible), len(edges))
 
     # 二分求最大可展示节点数（文本长度随 k 单调不减），模式同 context_guard
@@ -338,7 +350,8 @@ def _neighborhood_ids(edges: list, seeds: list[str], radius: int) -> set[str]:
 
 def _render_skeleton(kg, nodes: list,
                      prereq_of: dict[str, list[str]] | None = None,
-                     compact: bool = False) -> str:
+                     compact: bool = False,
+                     hide_mastery: bool = False) -> str:
     """可行域骨架：学科 → 板块 → `[id] 名称 (掌握度)` ← 前置名称。
 
     前置关系走**邻接式**（挂在节点行尾、只写名称），不再单列 `from → to (label)` 表：
@@ -366,8 +379,11 @@ def _render_skeleton(kg, nodes: list,
         lines.append(f"【{label}】")
         for n in group:
             pre = prereq_of.get(n["id"]) or []
-            lines.append(f"  [{n['id']}] {n['name']} (掌握度:{n.get('mastery', 0)})"
-                         + (f" ← {'、'.join(pre)}" if pre else ""))
+            if hide_mastery:
+                base = f"  [{n['id']}] {n['name']}"
+            else:
+                base = f"  [{n['id']}] {n['name']} (掌握度:{n.get('mastery', 0)})"
+            lines.append(base + (f" ← {'、'.join(pre)}" if pre else ""))
     return "\n".join(lines) if lines else "  (暂无节点)"
 
 
@@ -403,11 +419,15 @@ def _relation_lines(edges: list, scope: set[str], name_of: dict[str, str]) -> li
     return lines
 
 
-def _focus_lines(kg, focus_nodes: list, summary_chars: int) -> list[str]:
+def _focus_lines(kg, focus_nodes: list, summary_chars: int,
+                 hide_mastery: bool = False) -> list[str]:
     """焦点邻域渲染：`[id] 名称 (掌握度:x)` + `summary_chars` 字摘要（0=省摘要）。"""
     lines: list[str] = []
     for n in focus_nodes:
-        lines.append(f"  [{n['id']}] {n['name']} (掌握度:{n.get('mastery', 0)})")
+        if hide_mastery:
+            lines.append(f"  [{n['id']}] {n['name']}")
+        else:
+            lines.append(f"  [{n['id']}] {n['name']} (掌握度:{n.get('mastery', 0)})")
         if summary_chars:
             content = kg.get_node_content_preview(n["id"])
             lines.append(f"    摘要: {content[:summary_chars].replace(chr(10), ' ')}")
@@ -415,7 +435,7 @@ def _focus_lines(kg, focus_nodes: list, summary_chars: int) -> list[str]:
 
 
 def _render_focus_blocks(kg, nodes: list, edges: list, focus_ids: list[str],
-                         cap: int) -> str:
+                         cap: int, hide_mastery: bool = False) -> str:
     """两段式渲染（P1-1）：S4-a 全量骨架 + S4-b 焦点邻域（带摘要）。
 
     降级顺序（P1-2）：砍摘要 → 砍邻域规模 → 骨架段最后缩（缩时显式标注展示范围）。
@@ -425,7 +445,7 @@ def _render_focus_blocks(kg, nodes: list, edges: list, focus_ids: list[str],
     name_of = {n["id"]: n["name"] for n in nodes}
     all_ids = set(name_of)
     prereq = _prereq_map(edges, all_ids, name_of)
-    skeleton = _render_skeleton(kg, nodes, prereq)
+    skeleton = _render_skeleton(kg, nodes, prereq, hide_mastery=hide_mastery)
 
     near = _neighborhood_ids(edges, focus_ids, GRAPH_FOCUS_HOPS)
     focus_set = set(focus_ids)
@@ -442,7 +462,7 @@ def _render_focus_blocks(kg, nodes: list, edges: list, focus_ids: list[str],
         parts = [head, skel_text]
         if focus_nodes:
             parts.append("### 本次焦点邻域（与当前问题最相关，含摘要）")
-            parts.extend(_focus_lines(kg, focus_nodes, summary_chars))
+            parts.extend(_focus_lines(kg, focus_nodes, summary_chars, hide_mastery=hide_mastery))
             rel = _relation_lines(edges, {n["id"] for n in focus_nodes}, name_of)
             if rel:
                 parts.extend(["### 邻域内的其他关系"] + rel)
@@ -486,7 +506,7 @@ def _render_focus_blocks(kg, nodes: list, edges: list, focus_ids: list[str],
         return text
 
     # 阶梯 ⑦ 骨架只压缩冗余标注（前置名称），节点与掌握度仍一个不丢
-    bare = _render_skeleton(kg, nodes, prereq, compact=True)
+    bare = _render_skeleton(kg, nodes, prereq, compact=True, hide_mastery=hide_mastery)
     text = compose(bare, [], 0, no_detail)
     if cap <= 0 or len(text) <= cap:
         return text
@@ -498,8 +518,10 @@ def _render_focus_blocks(kg, nodes: list, edges: list, focus_ids: list[str],
 
     def shrink_trial(k: int) -> str:
         shown = nodes[:k]
-        return compose(_render_skeleton(kg, shown, prereq, compact=True), [], 0,
-                       [scope.format(k=k, total=total)])
+        return compose(
+            _render_skeleton(kg, shown, prereq, compact=True, hide_mastery=hide_mastery),
+            [], 0, [scope.format(k=k, total=total)],
+        )
 
     lo, hi, best = 1, total, 1
     while lo <= hi:

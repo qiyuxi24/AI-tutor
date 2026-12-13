@@ -60,21 +60,34 @@ class GraphRagSource:
         from app.core.rag.manager import rag_manager
         # 图谱结构性扩跳（ctx.metadata 由调用方给出，缺省 0=纯语义检索）
         hops = int(ctx.metadata.get("graph_hops") or 0)
-        results = await rag_manager.search(ctx.user_id, ctx.query,
-                                           top_k=ctx.top_k, hops=hops)
+        if ctx.library_ids is not None:
+            results = await rag_manager.search(
+                ctx.user_id, ctx.query, top_k=ctx.top_k, hops=hops,
+                library_ids=ctx.library_ids,
+            )
+        else:
+            results = await rag_manager.search(
+                ctx.user_id, ctx.query, top_k=ctx.top_k, hops=hops,
+            )
         hits = []
         for r in results:
+            lib_id = str(r.get("library_id") or "")
+            lib_name = (ctx.library_name_map or {}).get(lib_id, "") if lib_id else ""
+            meta = {
+                "node_id": r.get("node_id"),
+                "node_name": r.get("node_name"),
+                "chunk_index": r.get("chunk_index"),
+            }
+            if lib_id:
+                meta["library_id"] = lib_id
+                meta["library_name"] = lib_name
             hits.append(RagHit(
                 source=self.name,
                 content=r.get("content", ""),
                 score=r.get("score", 0.0),
                 heading=r.get("heading", ""),
                 path=r.get("node_name", ""),
-                metadata={
-                    "node_id": r.get("node_id"),
-                    "node_name": r.get("node_name"),
-                    "chunk_index": r.get("chunk_index"),
-                },
+                metadata=meta,
             ))
         return hits
 
@@ -135,14 +148,11 @@ class KbRagSource:
 
     def should_query(self, ctx: RagContext) -> bool:
         """
-        源自证可用性：只看"该用户有没有已索引资料"，不看调用方传了什么。
-
-        历史坑（2026-09-27）：这里曾写成 `bool(ctx.kb)` —— 把"源是否启用"外包给了
-        调用方构造的 ctx.kb。于是 chat 侧（按前端 kb_node_ids 判空）与 rag_search 侧
-        （只在 source=="kb" 时构造）各写一份开关逻辑、两处都错，上传的资料对 LLM
-        整源不可见且**不报任何错**。范围 ≠ 开关：漏传一个业务参数不该关掉一个数据源。
+        源自证可用性：只看"该用户（或目标库集合）有没有已索引资料"，不看调用方传了什么。
         """
         from app.core.kb.kb_manager import kb_manager
+        if ctx.library_ids is not None:
+            return kb_manager.has_indexed_content(ctx.user_id, library_ids=ctx.library_ids)
         return kb_manager.has_indexed_content(ctx.user_id)
 
     async def retrieve(self, ctx: RagContext) -> list[RagHit]:
@@ -152,61 +162,86 @@ class KbRagSource:
         node_ids = scope.get("node_ids") or []
         kb_name = scope.get("name") or "我的知识库"
 
-        # 目录节点 → 递归展开为文件节点 ID 列表。
-        # ⚠ 这里**不能**写 `file_node_ids or None`：空选区（选中的文件夹里一个文件
-        # 都没有，或最后一个文件刚被删掉）会被 `or` 悄悄放大成"检索全库"，
-        # 用户明确限定的范围变成了一句空话。空列表要原样传下去 ——
-        # `kb_manager.search` 把 `[]` 解释为"范围内没有可检索的东西"，返回空。
-        # 回归 `tests/test_kb_empty_scope.py`。
+        # 目录节点 → 递归展开为文件节点 ID 列表（空选区绝不放大为全库）。
         file_node_ids: list[int] = []
         for nid in node_ids:
             collected = kb_manager.collect_files(ctx.user_id, nid)
             file_node_ids.extend(collected)
         file_node_ids = list(set(file_node_ids))
-        scoped = bool(node_ids)                 # 调用方到底有没有指定范围
+        user_scoped = bool(node_ids)            # 用户是否显式点选了具体文件/目录
 
-        # 商用模式白名单（决策 #23）：排除 自动采集/L2 子树文件后再检索。
-        # ⚠ 白名单生效时**必须传显式 ID 列表、绝不传 None** —— None 是"不限范围"，
-        # 会让刚被排除的 L2 文件重新进来（回归 `test_commercial_full_kb_whitelist`）。
-        # 白名单为空 → 无可商用资料，跳过该源。
+        # 三路交集 ①：按库作用域收口
+        lib_scoped = ctx.library_ids is not None
+        if lib_scoped:
+            lib_files = kb_manager.list_libraries_file_ids(ctx.user_id, ctx.library_ids or [])
+            if not lib_files:
+                return []
+            if user_scoped:
+                lib_set = set(lib_files)
+                file_node_ids = [f for f in file_node_ids if f in lib_set]
+            else:
+                file_node_ids = list(lib_files)
+            if not file_node_ids:
+                return []
+
+        # 三路交集 ②：商用模式白名单（决策 #23）
         allowed = kb_manager.allowed_node_ids(ctx.user_id, ctx.mode)
         if allowed is not None:
-            if scoped:
+            if user_scoped or lib_scoped:
                 allowed_set = set(allowed)
                 file_node_ids = [f for f in file_node_ids if f in allowed_set]
             else:
-                # 未指定范围 → 用白名单本身当范围（等价于"全库减去不可商用"）
                 file_node_ids = list(allowed)
             if not file_node_ids:
                 return []
             search_scope = file_node_ids
         else:
-            # 无白名单：scope 决定是"指定范围"还是"不限范围"；
-            # 指定了范围就照实传（含空列表 → 检索不到东西）
-            search_scope = file_node_ids if scoped else None
+            search_scope = file_node_ids if (user_scoped or lib_scoped) else None
 
-        results = await kb_manager.search(
-            ctx.user_id, ctx.query,
-            node_ids=search_scope,
-            top_k=ctx.top_k,
-        )
+        # 解耦噪声闸门与库过滤：未手动点选文件时仍保持严格 unscoped 阈值！
+        if lib_scoped:
+            results = await kb_manager.search(
+                ctx.user_id, ctx.query,
+                node_ids=search_scope,
+                top_k=ctx.top_k,
+                unscoped=(not user_scoped),
+            )
+        else:
+            results = await kb_manager.search(
+                ctx.user_id, ctx.query,
+                node_ids=search_scope,
+                top_k=ctx.top_k,
+            )
+
+        file_lib_map: dict[int, str] = {}
+        if lib_scoped and results:
+            hit_file_ids = [int(r["node_id"]) for r in results if r.get("node_id") is not None]
+            file_lib_map = kb_manager.file_library_map(ctx.user_id, hit_file_ids)
 
         hits = []
         for r in results:
+            nid = r.get("node_id")
+            meta = {
+                "node_id": nid,
+                "chunk_id": r.get("chunk_id"),
+                "kb_name": kb_name,
+            }
+            if lib_scoped and nid is not None:
+                lid = file_lib_map.get(int(nid), "")
+                if lid:
+                    meta["library_id"] = lid
+                    meta["library_name"] = (ctx.library_name_map or {}).get(lid, "")
             hits.append(RagHit(
                 source=self.name,
                 content=r.get("content", ""),
                 score=r.get("score", 0.0),
                 heading=r.get("heading", ""),
                 path=self._path_label(r),
-                metadata={
-                    "node_id": r.get("node_id"),
-                    "chunk_id": r.get("chunk_id"),
-                    "kb_name": kb_name,
-                },
+                metadata=meta,
             ))
-        # B3.3：命中即累计来源引用次数（kb_manager.search 返回非空 = 命中；去重后按文档计）
-        _bump_reference_stats(ctx.user_id, [h.metadata.get("node_id") for h in hits])
+        # B3.3：他人库只读对话绝不修改原作者引用计数
+        if not ctx.read_only:
+            _bump_reference_stats(ctx.user_id, [h.metadata.get("node_id") for h in hits])
         return hits
 
     @staticmethod
@@ -244,14 +279,17 @@ class GraphStructureSource:
         kg = ctx.metadata.get("kg")
         if kg is None:
             return []
-        text = build_graph_context(
-            kg,
-            detailed=bool(ctx.metadata.get("graph_detailed", True)),
-            focus_node_id=ctx.metadata.get("focus_node_id") or "",
-            max_chars=ctx.metadata.get("graph_max_chars"),
+        hide_mastery = bool(ctx.read_only or ctx.metadata.get("hide_mastery"))
+        kwargs = {
+            "detailed": bool(ctx.metadata.get("graph_detailed", True)),
+            "focus_node_id": ctx.metadata.get("focus_node_id") or "",
+            "max_chars": ctx.metadata.get("graph_max_chars"),
             # P1-1 选片：本次 query 的焦点节点（None/空 → 退化为全量固定注入）
-            focus_ids=ctx.metadata.get("focus_ids"),
-        )
+            "focus_ids": ctx.metadata.get("focus_ids"),
+        }
+        if hide_mastery:
+            kwargs["hide_mastery"] = True
+        text = build_graph_context(kg, **kwargs)
         if not text or not text.strip():
             return []
         return [RagHit(source=self.name, content=text, score=1.0)]

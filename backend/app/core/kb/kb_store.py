@@ -498,6 +498,40 @@ class KbStore:
         ).fetchall()
         return [int(r["id"]) for r in rows]
 
+    def list_libraries_file_ids(self, user_id: int, library_ids: list[str]) -> list[int]:
+        """列出多个知识库下的全部文件节点 ID（500 条分批 IN；空列表直接返回 []）。"""
+        libs = list(dict.fromkeys(str(lid).strip() for lid in (library_ids or []) if str(lid).strip()))
+        if not libs:
+            return []
+        out: list[int] = []
+        for i in range(0, len(libs), 500):
+            batch = libs[i:i + 500]
+            marks = ",".join("?" * len(batch))
+            rows = self._conn.execute(
+                f"SELECT id FROM nodes WHERE user_id = ? AND type = 'file'"
+                f" AND library_id IN ({marks}) ORDER BY id",
+                (user_id, *batch),
+            ).fetchall()
+            out.extend(int(r["id"]) for r in rows)
+        return sorted(set(out))
+
+    def file_library_map(self, user_id: int, file_ids: list[int]) -> dict[int, str]:
+        """按文件节点 ID 批量反查归属 `library_id`（500 条分批 IN）。"""
+        ids = list(dict.fromkeys(int(fid) for fid in (file_ids or [])))
+        if not ids:
+            return {}
+        out: dict[int, str] = {}
+        for i in range(0, len(ids), 500):
+            batch = ids[i:i + 500]
+            marks = ",".join("?" * len(batch))
+            rows = self._conn.execute(
+                f"SELECT id, library_id FROM nodes WHERE user_id = ? AND id IN ({marks})",
+                (user_id, *batch),
+            ).fetchall()
+            for r in rows:
+                out[int(r["id"])] = str(r["library_id"] or "")
+        return out
+
     def move_subtree_to_library(
         self,
         user_id: int,

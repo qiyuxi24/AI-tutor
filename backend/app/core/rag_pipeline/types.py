@@ -57,3 +57,9 @@ class RagContext:
     sources: Optional[set[str]] = None
     mode: str = "personal"
     metadata: dict[str, Any] = field(default_factory=dict)
+    # cross-lib-rag 扩展字段（默认全为向后兼容零值）
+    actor_id: Optional[int] = None
+    library_id: Optional[str] = None
+    library_ids: Optional[list[str]] = None
+    library_name_map: dict[str, str] = field(default_factory=dict)
+    read_only: bool = False

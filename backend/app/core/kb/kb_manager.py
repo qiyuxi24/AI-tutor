@@ -631,7 +631,8 @@ class KbManager:
 
     async def search(self, user_id: int, query: str,
                      node_ids: list[int] | None = None,
-                     top_k: int = 5) -> list[dict]:
+                     top_k: int = 5,
+                     unscoped: Optional[bool] = None) -> list[dict]:
         """
         在指定目录范围（文件节点列表）内混合检索（向量 + whoosh BM25，宽召回 + 加权融合）。
 
@@ -707,8 +708,8 @@ class KbManager:
         # 不限范围时**加严**（2026-11-15）：没选任何资料时最怕"动不动把整个知识库翻一遍"，
         # 一个常见 bigram 的词面命中就能带出一堆无关片段塞进提示词。用户显式选了范围则
         # 不加严 —— 那是他自己圈定的资料，宁多勿漏（范围内本来就没几条）。
-        unscoped = node_ids is None
-        if unscoped:
+        is_unscoped = (node_ids is None) if unscoped is None else bool(unscoped)
+        if is_unscoped:
             # BM25 用相对阈值（见 UNSCOPED_BM25_REL_RATIO 注释：绝对阈值分不开噪声）
             bm25_ok = _top_relative_ids(sparse_results, UNSCOPED_BM25_REL_RATIO)
             vec_min = UNSCOPED_MIN_SCORE
@@ -906,8 +907,29 @@ class KbManager:
         )
 
     def list_library_file_ids(self, user_id: int, library_id: str) -> list[int]:
-        """列出某知识库名下的全部文件节点 ID。"""
+        """列出某知识库名下的全部文件节点 ID（kb.db 不存在时返回 [] 不建空文件）。"""
+        db_path = self.data_dir / str(user_id) / "kb.db"
+        if user_id not in self._stores and not db_path.exists():
+            return []
         return self._get_store(user_id).list_library_file_ids(user_id, library_id)
+
+    def list_libraries_file_ids(self, user_id: int, library_ids: list[str]) -> list[int]:
+        """列出多个知识库下的全部文件节点 ID（kb.db 不存在或 library_ids 为空返回 []）。"""
+        if not library_ids:
+            return []
+        db_path = self.data_dir / str(user_id) / "kb.db"
+        if user_id not in self._stores and not db_path.exists():
+            return []
+        return self._get_store(user_id).list_libraries_file_ids(user_id, library_ids)
+
+    def file_library_map(self, user_id: int, file_ids: list[int]) -> dict[int, str]:
+        """批量反查文件所属 library_id（kb.db 不存在或 file_ids 为空返回 {}）。"""
+        if not file_ids:
+            return {}
+        db_path = self.data_dir / str(user_id) / "kb.db"
+        if user_id not in self._stores and not db_path.exists():
+            return {}
+        return self._get_store(user_id).file_library_map(user_id, file_ids)
 
     def move_subtree_to_library(
         self,
@@ -962,23 +984,61 @@ class KbManager:
                 files.update(store.collect_descendant_files(user_id, node["id"]))
         return sorted(files)
 
-    def has_indexed_content(self, user_id: int) -> bool:
+    def has_indexed_content(
+        self, user_id: int, library_ids: Optional[list[str]] = None
+    ) -> bool:
         """
-        该用户是否有**可检索的已索引分块**（只读探测，不建目录、不建表、不写任何东西）。
-
-        用途：检索源自证可用性（`KbRagSource.should_query`）。"知识库源要不要参与检索"
-        应由"有没有数据"决定，而不是由调用方传了哪些参数决定 —— 后者曾让 chat 侧与
-        rag_search 侧各写一份开关逻辑、两处都错，上传的资料静默不可达。
-
-        零副作用是硬要求：`_get_vec_store()` 会创建 per-user 库文件，若在这里用它会
-        给每个从未用过知识库的用户凭空建库。
+        该用户（可选限定在 `library_ids` 内）是否有**可检索的已索引分块**
+        （只读探测，不建目录、不建表、不写任何东西）。
         """
         rag_db = self.data_dir / str(user_id) / "rag.db"
         if not rag_db.exists():
             return False
+        if library_ids is not None:
+            libs = list(dict.fromkeys(str(lid).strip() for lid in library_ids if str(lid).strip()))
+            if not libs:
+                return False
+            kb_db = self.data_dir / str(user_id) / "kb.db"
+            if not kb_db.exists():
+                return False
+            try:
+                file_ids: list[int] = []
+                kb_conn = sqlite3.connect(f"{kb_db.as_uri()}?mode=ro", uri=True)
+                try:
+                    for i in range(0, len(libs), 500):
+                        batch = libs[i:i + 500]
+                        marks = ",".join("?" * len(batch))
+                        rows = kb_conn.execute(
+                            f"SELECT id FROM nodes WHERE user_id = ? AND type = 'file'"
+                            f" AND library_id IN ({marks})",
+                            (user_id, *batch),
+                        ).fetchall()
+                        file_ids.extend(int(r[0]) for r in rows)
+                finally:
+                    kb_conn.close()
+                if not file_ids:
+                    return False
+                rag_conn = sqlite3.connect(f"{rag_db.as_uri()}?mode=ro", uri=True)
+                try:
+                    for i in range(0, len(file_ids), 500):
+                        batch = file_ids[i:i + 500]
+                        marks = ",".join("?" * len(batch))
+                        hit = rag_conn.execute(
+                            f"SELECT 1 FROM doc_chunks WHERE user_id = ?"
+                            f" AND node_id IN ({marks}) LIMIT 1",
+                            (user_id, *batch),
+                        ).fetchone()
+                        if hit is not None:
+                            return True
+                    return False
+                finally:
+                    rag_conn.close()
+            except sqlite3.Error:
+                return False
+
         try:
             # 只读 URI：库不存在/表不存在/被占用都退化为"没有内容"，绝不抛错影响主对话
-            conn = sqlite3.connect(f"file:{rag_db}?mode=ro", uri=True)
+            conn = sqlite3.connect(f"{rag_db.as_uri()}?mode=ro", uri=True)
             try:
                 return conn.execute(
                     "SELECT 1 FROM doc_chunks LIMIT 1"
