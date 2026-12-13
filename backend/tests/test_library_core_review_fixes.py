@@ -505,9 +505,17 @@ async def test_important_9_section_quiz_preserves_library_id(env, monkeypatch):
         return True
 
     monkeypatch.setattr("app.core.quiz.chat_quiz.start_background_generation", _fake_start)
-    r = env["client"].post(
+    # collab-locks-lineage 业务规则 #5：非 owner（含 editor）不可触发后台小节出题，防污染 owner 学习态与计费
+    r_editor = env["client"].post(
         f"/api/v1/knowledge/node/{nid}/section/{sid}/quiz",
         headers=_headers(bob_id, L1),
+    )
+    assert r_editor.status_code == 403
+    assert "E-LIB-004" in r_editor.json()["detail"]
+
+    r = env["client"].post(
+        f"/api/v1/knowledge/node/{nid}/section/{sid}/quiz",
+        headers=_headers(alice_id, L1),
     )
     assert r.status_code == 200
     assert captured["library_id"] == L1

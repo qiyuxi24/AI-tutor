@@ -44,6 +44,7 @@ API 层只负责：参数校验、HTTP 状态控制、调用 KnowledgeGraph 方�
 无前端入口，是给运维脚本与人工调用的接口（见 docs/归档/知识图谱/知识图谱_模块结构与封装调研.md §6）。
 """
 
+import inspect
 import logging
 from urllib.parse import quote
 
@@ -54,7 +55,7 @@ from app.core.kg_taxonomy import assign_taxonomy
 from app.core.kg.skeleton import create_skeleton_from_plan
 from app.core.knowledge_graph import (
     KnowledgeGraph, LEARN_MARK_BY_USER, LEARN_MARKS, MASTERY_ALL_SECTIONS_PASSED,
-    new_learn_state, read_learn_state,
+    VersionConflictError, new_learn_state, read_learn_state,
 )
 from app.core.prerequisite import (
     DEFAULT_MAX_PARENTS, DEFAULT_THRESHOLD, apply_candidates, infer_prerequisites,
@@ -67,7 +68,19 @@ from app.core.error_codes import ErrorCode, log_error
 from app.core.quiz.quiz_store import quiz_manager
 from app.core.auth import get_current_user, get_current_user_from_token
 from app.core.library_access import LibraryContext, require_library_access, unwrap_library_ctx
-from app.core.event_bus import GRAPH_UPDATED, broadcast, subscribe
+from app.core.library_collab import (
+    DELETED_USER_NAME,
+    InvalidCollabOperationError,
+    LockReleaseDeniedError,
+    NodeLockedError,
+    acquire_or_renew_lock,
+    assert_nodes_not_locked_by_other,
+    assert_not_locked_by_other,
+    get_node_lock,
+    notify_library_members,
+    release_node_lock,
+)
+from app.core.event_bus import GRAPH_UPDATED, NODE_LOCK_CHANGED, broadcast, subscribe
 from app.core import notices
 from app.core.graph_analyzer import GraphAnalyzer
 from app.models.schemas import (
@@ -81,6 +94,99 @@ def _open_kg(ctx: LibraryContext) -> KnowledgeGraph:
     if ctx.library_id is not None:
         return KnowledgeGraph(user_id=ctx.owner_id, library_id=ctx.library_id)
     return KnowledgeGraph(user_id=ctx.owner_id)
+
+
+def _normalize_optional_int(val) -> int | None:
+    """兼容 FastAPI Query 默认哨兵对象（测试直调路由函数时忽略非整数哨兵）。"""
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, int):
+        return val
+    try:
+        return int(val)
+    except (TypeError, ValueError):
+        return None
+
+
+def _effective_lib_id(ctx: LibraryContext, node: dict | None = None) -> str:
+    if ctx.library_id:
+        return ctx.library_id
+    if node and node.get("library_id"):
+        return str(node.get("library_id") or "")
+    return ""
+
+
+def _notify_graph_updated(ctx: LibraryContext, extra: dict | None = None) -> None:
+    """带 library_id 时定向推送给该库成员与所有者（不污染跨库订阅者）；老无库路径保兼容广播。"""
+    if ctx.library_id:
+        payload = {"library_id": ctx.library_id, **(extra or {})}
+        notify_library_members(ctx.library_id, GRAPH_UPDATED, payload, persist=False)
+    else:
+        broadcast(GRAPH_UPDATED)
+
+
+def _lookup_usernames(kg: KnowledgeGraph, user_ids: list[int | None]) -> dict[int, str]:
+    if not hasattr(kg, "_conn"):
+        return {}
+    valid = sorted({int(u) for u in user_ids if u is not None})
+    if not valid:
+        return {}
+    marks = ",".join("?" * len(valid))
+    rows = kg._conn.execute(
+        f"SELECT id, username FROM users WHERE id IN ({marks})", valid
+    ).fetchall()
+    return {int(r["id"]): str(r["username"] or DELETED_USER_NAME) for r in rows}
+
+
+def _display_username(uid: int | None, umap: dict[int, str]) -> str:
+    if uid is None:
+        return DELETED_USER_NAME
+    return umap.get(int(uid), DELETED_USER_NAME)
+
+
+def _node_attribution_fields(kg: KnowledgeGraph, node: dict) -> dict:
+    cb = node.get("created_by")
+    ub = node.get("updated_by")
+    umap = _lookup_usernames(kg, [cb, ub])
+    return {
+        "version": int(node.get("version") or 1),
+        "created_by": int(cb) if cb is not None else None,
+        "created_by_name": _display_username(cb, umap),
+        "updated_by": int(ub) if ub is not None else None,
+        "updated_by_name": _display_username(ub, umap),
+    }
+
+
+def _raise_node_locked(e: NodeLockedError) -> None:
+    # 严禁设置非 ASCII 响应头（防中文持锁名触发 Starlette Latin-1 500）
+    log_error(
+        ErrorCode.LIB_NODE_LOCKED,
+        detail=str(e),
+        context={"node_id": e.node_id, "holder_id": e.holder_id},
+    )
+    raise HTTPException(
+        status_code=409,
+        detail=f"[{ErrorCode.LIB_NODE_LOCKED[0]}] {e}",
+    ) from e
+
+
+def _raise_version_conflict(e: VersionConflictError) -> None:
+    log_error(
+        ErrorCode.LIB_VERSION_CONFLICT,
+        detail=str(e),
+        context={
+            "node_id": e.node_id,
+            "expected": e.expected_version,
+            "current": e.current_version,
+        },
+    )
+    raise HTTPException(
+        status_code=409,
+        detail=(
+            f"[{ErrorCode.LIB_VERSION_CONFLICT[0]}] "
+            f"知识点已被他人更新（当前版本 v{e.current_version}），请刷新获取最新版本后再保存"
+        ),
+    ) from e
 
 
 def _sanitize_stat_entry(entry: dict) -> dict:
@@ -159,10 +265,19 @@ class SectionLearnRequest(BaseModel):
 class SectionContentUpdate(BaseModel):
     """小节正文覆盖（`PUT /knowledge/node/{node_id}/section/{sid}`）。
 
-    只一个字段：整节 Markdown 全文。**空串合法**（清空一节是合法操作），
+    只一个必填字段：整节 Markdown 全文。**空串合法**（清空一节是合法操作），
     但超长直接 400 —— 静默截断等于数据丢失。
+    可选 `expected_version` 校验所属节点乐观并发版本号。
     """
     content: str = Field(..., description="该小节的完整 Markdown 正文")
+    expected_version: int | None = Field(default=None, description="可选：期望的节点版本号")
+
+
+class NodeLockAcquireRequest(BaseModel):
+    """节点编辑锁抢锁/续约请求体（全部字段可选）。"""
+    section_id: str | None = Field(default=None, max_length=64)
+    ttl_seconds: int | None = Field(default=None)
+    lock_token: str | None = Field(default=None, max_length=128)
 
 
 # 单节正文上限：与知识库文件的 `KB_EDIT_MAX_CHARS` 同量级。一节写 200 万字只可能是
@@ -277,11 +392,20 @@ async def delete_graph(subject: str = Query(..., description="要删除的学科
 
     kg = _open_kg(ctx)
     try:
+        subj_node_ids = [n["id"] for n in kg.get_nodes_by_subject(subj)]
+        try:
+            assert_nodes_not_locked_by_other(
+                subj_node_ids,
+                library_id=ctx.library_id,
+                actor_id=ctx.actor_id,
+            )
+        except NodeLockedError as e:
+            _raise_node_locked(e)
         result = kg.remove_subject(subj)   # 含 RAG 索引清理（收口在 kg 层）
     finally:
         kg.close()
 
-    broadcast(GRAPH_UPDATED)
+    _notify_graph_updated(ctx)
     return {"status": "ok", **result}
 
 
@@ -318,7 +442,7 @@ async def rename_subject(req: RenameSubjectRequest,
     finally:
         kg.close()
 
-    broadcast(GRAPH_UPDATED)
+    _notify_graph_updated(ctx)
     return {"status": "ok", **result}
 
 
@@ -346,7 +470,7 @@ async def rename_board(req: RenameBoardRequest,
     finally:
         kg.close()
 
-    broadcast(GRAPH_UPDATED)
+    _notify_graph_updated(ctx)
     return {"status": "ok", **result}
 
 
@@ -374,7 +498,7 @@ async def delete_board(subject: str = Query(..., description="所属学科名"),
     finally:
         kg.close()
 
-    broadcast(GRAPH_UPDATED)
+    _notify_graph_updated(ctx)
     return {"status": "ok", **result}
 
 
@@ -424,7 +548,7 @@ async def fill_pending_graph(subject: str = Query(..., description="课名，如
             # P0-1：补上的正文要立刻可检索（写路径已在出口登记，这里落索引）
             from app.core.rag.node_indexer import flush
             await flush(ctx.owner_id, kg)
-            broadcast(GRAPH_UPDATED)
+            _notify_graph_updated(ctx)
         return result
     finally:
         kg.close()
@@ -502,6 +626,14 @@ async def get_node_detail(node_id: str,
             }
         )
 
+        attrib = _node_attribution_fields(kg, node)
+        effective_lib = _effective_lib_id(ctx, node)
+        lock_info = (
+            None
+            if ctx.role == "public_viewer"
+            else get_node_lock(node_id, library_id=effective_lib, actor_id=ctx.actor_id)
+        )
+
         return {
             "id": node["id"],
             "name": node["name"],
@@ -517,7 +649,105 @@ async def get_node_detail(node_id: str,
             "mastery": node.get("mastery", 0) if is_owner else 0,
             "summary": node.get("summary", ""),
             "file_path": node.get("file_path", ""),
+            **attrib,
+            "lock": lock_info,
         }
+    finally:
+        kg.close()
+
+
+# ══════════════════════════════════════════════════════════════════
+#  F6: 节点编辑锁（防跨库 IDOR：先验节点归属再读写 node_locks）
+# ══════════════════════════════════════════════════════════════════
+
+@router.get("/knowledge/node/{node_id}/lock")
+async def get_node_lock_endpoint(
+    node_id: str,
+    user_id: LibraryContext = Depends(require_library_access("read")),
+):
+    """查询节点当前编辑锁（仅库成员与 owner；public_viewer 返回 403 E-LIB-002）。"""
+    ctx = unwrap_library_ctx(user_id)
+    if ctx.role == "public_viewer":
+        msg = log_error(
+            ErrorCode.LIB_ACCESS_DENIED,
+            detail="公开访客不可查询节点编辑锁",
+            context={"library_id": ctx.library_id, "node_id": node_id, "actor_id": ctx.actor_id},
+        )
+        raise HTTPException(status_code=403, detail=msg)
+    kg = _open_kg(ctx)
+    try:
+        node = kg.get_node(node_id)
+        if node is None:
+            raise HTTPException(status_code=404, detail=f"节点不存在：{node_id}")
+        return get_node_lock(
+            node_id,
+            library_id=_effective_lib_id(ctx, node),
+            actor_id=ctx.actor_id,
+        )
+    finally:
+        kg.close()
+
+
+@router.post("/knowledge/node/{node_id}/lock")
+async def acquire_node_lock_endpoint(
+    node_id: str,
+    req: NodeLockAcquireRequest | None = Body(default=None),
+    user_id: LibraryContext = Depends(require_library_access("write")),
+):
+    """原子抢锁或续约（仅 owner/editor；他人持有有效锁返回 409 E-LIB-008）。"""
+    ctx = unwrap_library_ctx(user_id)
+    kg = _open_kg(ctx)
+    try:
+        node = kg.get_node(node_id)
+        if node is None:
+            raise HTTPException(status_code=404, detail=f"节点不存在：{node_id}")
+        try:
+            return acquire_or_renew_lock(
+                node_id,
+                library_id=_effective_lib_id(ctx, node),
+                actor_id=ctx.actor_id,
+                section_id=req.section_id if req else None,
+                ttl_seconds=req.ttl_seconds if req else None,
+                lock_token=req.lock_token if req else None,
+            )
+        except InvalidCollabOperationError as e:
+            msg = log_error(ErrorCode.LIB_INVALID_OPERATION, detail=str(e))
+            raise HTTPException(status_code=400, detail=msg) from e
+        except NodeLockedError as e:
+            _raise_node_locked(e)
+    finally:
+        kg.close()
+
+
+@router.delete("/knowledge/node/{node_id}/lock")
+async def release_node_lock_endpoint(
+    node_id: str,
+    lock_token: str | None = Query(default=None),
+    user_id: LibraryContext = Depends(require_library_access("write")),
+):
+    """释放节点锁（持锁人校验 lock_token 释放，或 owner 强释他人锁并通知被踢人）。"""
+    ctx = unwrap_library_ctx(user_id)
+    effective_token = lock_token if isinstance(lock_token, str) else None
+    kg = _open_kg(ctx)
+    try:
+        node = kg.get_node(node_id)
+        if node is None:
+            raise HTTPException(status_code=404, detail=f"节点不存在：{node_id}")
+        try:
+            return release_node_lock(
+                node_id,
+                library_id=_effective_lib_id(ctx, node),
+                actor_id=ctx.actor_id,
+                actor_role=ctx.role,
+                lock_token=effective_token,
+            )
+        except LockReleaseDeniedError as e:
+            msg = log_error(
+                ErrorCode.LIB_WRITE_DENIED,
+                detail=str(e),
+                context={"node_id": node_id, "actor_id": ctx.actor_id},
+            )
+            raise HTTPException(status_code=403, detail=msg) from e
     finally:
         kg.close()
 
@@ -530,23 +760,33 @@ async def get_node_section(node_id: str, section_id: str,
     小节不进图谱结构，只是节点文件夹里的平行 MD + manifest 路由（见设计 §3）——
     点开哪节读哪节，正文永不全量加载。老节点（无 manifest）没有任何小节。
 
-    返回：`{"id","title","kind","status","content"}`；节点或小节不存在 → 404。
+    返回：`{"id","title","kind","status","content","version","created_by",...,"lock"}`；节点或小节不存在 → 404。
     """
     ctx = unwrap_library_ctx(user_id)
     kg = _open_kg(ctx)
     try:
-        if kg.get_node(node_id) is None:
+        node = kg.get_node(node_id)
+        if node is None:
             raise HTTPException(status_code=404, detail=f"节点不存在：{node_id}")
         section = next((s for s in kg.list_sections(node_id)
                         if s.get("id") == section_id), None)
         if section is None:
             raise HTTPException(status_code=404, detail=f"小节不存在：{section_id}")
+        attrib = _node_attribution_fields(kg, node)
+        effective_lib = _effective_lib_id(ctx, node)
+        lock_info = (
+            None
+            if ctx.role == "public_viewer"
+            else get_node_lock(node_id, library_id=effective_lib, actor_id=ctx.actor_id)
+        )
         return {
             "id": section.get("id"),
             "title": section.get("title", ""),
             "kind": section.get("kind", ""),
             "status": section.get("status", ""),
             "content": kg.read_section(node_id, section_id),
+            **attrib,
+            "lock": lock_info,
         }
     finally:
         kg.close()
@@ -556,24 +796,7 @@ async def get_node_section(node_id: str, section_id: str,
 async def update_node_section(node_id: str, section_id: str,
                               req: SectionContentUpdate,
                               user_id: LibraryContext = Depends(require_library_access("write"))):
-    """覆盖**单个小节**的正文（节点详情阅读器的「保存」）。
-
-    为什么需要这个端点：小节化之后，一个节点的正文分散在多个平行 MD 里，没有
-    「主文件」可以写 —— 既有的 `PUT /knowledge/node/{id}`（`update_node_content`）
-    只会写 `nodes/{id}.md`，对有小节的节点写下去是**孤儿文件**，谁都不会读它。
-    所以小节正文必须有自己的一条写路径。
-
-    行为：
-      · `write_section` 同时把该节标 `filled`、刷新 `updated_at`（正文有了就不再是骨架）；
-      · 写完 `flush` 索引 —— 否则按需检索里一直是旧正文（与既有正文写入同一口径）；
-      · `broadcast(GRAPH_UPDATED)`：节点详情的 `updated_at`/`content_status` 会变，
-        图谱与看板要能看到。
-
-    **不新建小节、不改标题/kind**：那些是生成管线与小节管理的事，本端点只管正文。
-
-    返回：`{"status","node_id","section_id","chars","total_chars"}`；
-    节点/小节不存在 → 404；超长 → 400。
-    """
+    """覆盖**单个小节**的正文（节点详情阅读器的「保存」）。"""
     ctx = unwrap_library_ctx(user_id)
     if len(req.content) > SECTION_EDIT_MAX_CHARS:
         raise HTTPException(
@@ -582,10 +805,32 @@ async def update_node_section(node_id: str, section_id: str,
         )
     kg = _open_kg(ctx)
     try:
-        if kg.get_node(node_id) is None:
+        node = kg.get_node(node_id)
+        if node is None:
             raise HTTPException(status_code=404, detail=f"节点不存在：{node_id}")
         try:
-            kg.write_section(node_id, section_id, req.content)
+            assert_not_locked_by_other(
+                node_id,
+                library_id=_effective_lib_id(ctx, node),
+                actor_id=ctx.actor_id,
+            )
+        except NodeLockedError as e:
+            _raise_node_locked(e)
+        try:
+            if "expected_version" in inspect.signature(kg.write_section).parameters:
+                new_ver = kg.write_section(
+                    node_id,
+                    section_id,
+                    req.content,
+                    actor_id=ctx.actor_id,
+                    expected_version=req.expected_version,
+                    bump_version=True,
+                )
+            else:
+                kg.write_section(node_id, section_id, req.content)
+                new_ver = int(node.get("version") or 1) + 1
+        except VersionConflictError as e:
+            _raise_version_conflict(e)
         except ValueError as e:
             raise HTTPException(status_code=404, detail=str(e)) from e
 
@@ -593,7 +838,8 @@ async def update_node_section(node_id: str, section_id: str,
         from app.core.rag.node_indexer import flush
         await flush(ctx.owner_id, kg)
 
-        broadcast(GRAPH_UPDATED)
+        _notify_graph_updated(ctx, {"node_id": node_id})
+        umap = _lookup_usernames(kg, [ctx.actor_id])
         total = len(req.content)
         return {
             "status": "ok",
@@ -601,6 +847,9 @@ async def update_node_section(node_id: str, section_id: str,
             "section_id": section_id,
             "chars": total,
             "total_chars": total,
+            "version": new_ver,
+            "updated_by": ctx.actor_id,
+            "updated_by_name": _display_username(ctx.actor_id, umap),
         }
     finally:
         kg.close()
@@ -610,28 +859,28 @@ async def update_node_section(node_id: str, section_id: str,
 async def generate_node_sections(node_id: str,
                                  req: GenerateSectionsRequest | None = Body(default=None),
                                  user_id: LibraryContext = Depends(require_library_access("write"))):
-    """触发节点**小节化生成管线**（阶段①规划 + 阶段②逐节成文，见设计 §6）。
-
-    请求体可选：`{"force": true}` 覆盖已生成的小节重新生成；缺省 / 空体 = false。
-    生成是节点建成后的**第二跳深化**，独立于建图管线（§6.3）；单节失败只标 `failed`，
-    不拖垮整批。
-
-    返回：直接透传 `SectionGenerator.generate` 的
-        `{"status","created","failed","message"}`；节点不存在 → 404。
-
-    小节不进图谱结构、不影响图渲染；仅阶段①回写 `nodes.summary` 会让地图标签变新鲜，
-    故成功后发一次 `graph_updated`（保守口径，与 `fill_pending_graph` 一致）。
-    """
+    """触发节点**小节化生成管线**（阶段①规划 + 阶段②逐节成文，见设计 §6）。"""
     ctx = unwrap_library_ctx(user_id)
     kg = _open_kg(ctx)
     try:
-        if kg.get_node(node_id) is None:
+        node = kg.get_node(node_id)
+        if node is None:
             raise HTTPException(status_code=404, detail=f"节点不存在：{node_id}")
+        try:
+            assert_not_locked_by_other(
+                node_id,
+                library_id=_effective_lib_id(ctx, node),
+                actor_id=ctx.actor_id,
+            )
+        except NodeLockedError as e:
+            _raise_node_locked(e)
         from app.core.kb.section_generator import SectionGenerator  # 延迟导入：避免拖慢 API 启动
         result = await SectionGenerator(ctx.owner_id).generate(
             kg, node_id, force=bool(req.force) if req else False)
-        if result.get("status") == "ok" and result.get("created"):
-            broadcast(GRAPH_UPDATED)
+        if result.get("status") == "ok" and (result.get("created") or result.get("failed")):
+            if hasattr(kg, "bump_node_version"):
+                kg.bump_node_version(node_id, actor_id=ctx.actor_id)
+            _notify_graph_updated(ctx, {"node_id": node_id})
         return result
     finally:
         kg.close()
@@ -727,7 +976,7 @@ async def get_node_video_sources(node_id: str,
 
 @router.post("/knowledge/node/{node_id}/section/{section_id}/quiz")
 async def generate_section_quiz(node_id: str, section_id: str,
-                                user_id: LibraryContext = Depends(require_library_access("write"))):
+                                user_id: LibraryContext = Depends(require_library_access("study"))):
     """针对某个**小节**出一道题（后台生成，几秒后推 `quiz_ready`）。
 
     与对话内出题共用 `chat_quiz` 的同一去重位（`_INFLIGHT` 是 per-user 的），
@@ -810,7 +1059,7 @@ async def update_section_learn(node_id: str, section_id: str,
                 mastery_evidence=f"node:{node_id}",
             )
             mastery = MASTERY_ALL_SECTIONS_PASSED
-            broadcast(GRAPH_UPDATED)     # 图谱节点颜色 / 学习看板跟着变
+            _notify_graph_updated(ctx, {"node_id": node_id})     # 图谱节点颜色 / 学习看板跟着变
         return {"section_id": section_id, "learn": learn,
                 "mastery": mastery, "progress": progress}
     finally:
@@ -819,23 +1068,48 @@ async def update_section_learn(node_id: str, section_id: str,
 
 @router.delete("/knowledge/node/{node_id}/section/{section_id}")
 async def delete_node_section(node_id: str, section_id: str,
+                              expected_version: int | None = Query(default=None),
                               user_id: LibraryContext = Depends(require_library_access("write"))):
-    """删除节点下的**单个小节**（删该节 MD + manifest 条目）。
-
-    **不删节点本体**：小节只是节点文件夹里的平行 MD，图谱里的节点与边一概不动。
-    要删知识点本体，用 `DELETE /knowledge/node/{node_id}`。
-
-    返回：`{"deleted": true}`；节点或小节不存在 → 404。
-    """
+    """删除节点下的**单个小节**（删该节 MD + manifest 条目，并递增节点版本）。"""
     ctx = unwrap_library_ctx(user_id)
+    exp_ver = _normalize_optional_int(expected_version)
     kg = _open_kg(ctx)
     try:
-        if kg.get_node(node_id) is None:
+        node = kg.get_node(node_id)
+        if node is None:
             raise HTTPException(status_code=404, detail=f"节点不存在：{node_id}")
+        try:
+            assert_not_locked_by_other(
+                node_id,
+                library_id=_effective_lib_id(ctx, node),
+                actor_id=ctx.actor_id,
+            )
+        except NodeLockedError as e:
+            _raise_node_locked(e)
         # delete_section 返回 bool：无 manifest / 无此节 → False（口径见 KnowledgeGraph）
-        if not kg.delete_section(node_id, section_id):
+        try:
+            if "expected_version" in inspect.signature(kg.delete_section).parameters:
+                deleted = kg.delete_section(
+                    node_id,
+                    section_id,
+                    actor_id=ctx.actor_id,
+                    expected_version=exp_ver,
+                    bump_version=True,
+                )
+            else:
+                deleted = kg.delete_section(node_id, section_id)
+        except VersionConflictError as e:
+            _raise_version_conflict(e)
+        if not deleted:
             raise HTTPException(status_code=404, detail=f"小节不存在：{section_id}")
-        return {"deleted": True}
+        updated = kg.get_node(node_id)
+        new_ver = (
+            int(updated.get("version") or 1)
+            if updated and updated.get("version") is not None
+            else int(node.get("version") or 1) + 1
+        )
+        _notify_graph_updated(ctx, {"node_id": node_id})
+        return {"deleted": True, "version": new_ver}
     finally:
         kg.close()
 
@@ -901,18 +1175,16 @@ async def get_node_quizzes(node_id: str,
 #  节点 CRUD
 # ══════════════════════════════════════════════════════════════════
 
-async def _create_node_via_pipeline(kg: KnowledgeGraph, data: dict) -> tuple[str, dict]:
+async def _create_node_via_pipeline(
+    kg: KnowledgeGraph,
+    data: dict,
+    *,
+    actor_id: int | None = None,
+    ctx: LibraryContext | None = None,
+) -> tuple[str, dict]:
     """
     「手动建一个节点」写流程：补 ID → 构造 node_data → 归属判定 → 收口写入
     → 回写真实落点 → 发图变更事件。
-
-    入参 data: 直出请求体（可含 id/name/content/...），**会被就地补 id**。
-    返回: (real_id, node_data)
-        real_id:   实际落点 ID —— 同名并轨命中已有节点时是**已有节点**的 ID；
-        node_data: 已回写 real_id 的节点字典（调用端点把它塞进回执）。
-
-    异常: KeyError（缺 name，转 400「缺少必填字段」）、ValueError（ID 冲突等）原样抛出，
-    HTTP 状态口径由调用端点决定。
     """
     if not data.get("id"):  # 未给 ID → 自动生成
         data["id"] = kg.generate_node_id(data.get("name", ""))
@@ -929,14 +1201,18 @@ async def _create_node_via_pipeline(kg: KnowledgeGraph, data: dict) -> tuple[str
         "added_by": data.get("added_by", "human"),
         "confidence": data.get("confidence"),
     }
+    if actor_id is not None:
+        node_data["created_by"] = actor_id
+        node_data["updated_by"] = actor_id
 
     await assign_taxonomy(kg, node_data)
 
-    # 建库 + 写 MD 一次完成（模板收口在 KnowledgeGraph）。
-    # 返回的是**实际落点**的 ID：同名并轨命中已有节点时是已有节点的 ID，
-    # 回执必须用它，否则前端拿到一个不存在的 id。
-    real_id = kg.create_node_with_content(node_data, data.get("content") or "",
-                                          origin="manual")
+    # 建库 + 写 MD 一次完成（模板收口在 KnowledgeGraph；署名通过 node_data 透传以兼容历史测试桩）。
+    real_id = kg.create_node_with_content(
+        node_data,
+        data.get("content") or "",
+        origin="manual",
+    )
     node_data["id"] = real_id
     node_data["file"] = f"nodes/{real_id}.md"
 
@@ -944,30 +1220,17 @@ async def _create_node_via_pipeline(kg: KnowledgeGraph, data: dict) -> tuple[str
     from app.core.rag.node_indexer import flush
     await flush(kg.user_id, kg)
 
-    broadcast(GRAPH_UPDATED)
+    if ctx is not None:
+        _notify_graph_updated(ctx, {"node_id": real_id})
+    else:
+        broadcast(GRAPH_UPDATED)
     return real_id, node_data
 
 
 @router.post("/knowledge/node")
 async def create_node(data: dict = Body(...),
                       user_id: LibraryContext = Depends(require_library_access("write"))):
-    """
-    创建新节点及 MD 文件
-
-    支持两种调用方式：
-    1. 手动创建（前端）：只需传 name, tags, content，ID 自动生成
-       例: {"name": "二叉树", "tags": ["数据结构", "递归"], "content": "# 二叉树\n..."}
-    2. AI function calling：传完整的 id, name, tags, content 等
-       例: {"id": "binary_tree", "name": "二叉树", ...}
-
-    返回: {"status": "ok", "node": {...完整节点信息...}}
-
-    未指定学科（tags 里的学科标签）或板块（board）时，按"规则+LLM"自动判定并写入
-    （见 core/kg_taxonomy.py）；判定失败落「未分类」，不影响建节点。
-
-    注意：使用 dict + Body(...) 而非 Pydantic 模型，因为需要兼容 AI function calling
-    传来的额外字段（id, from_nodes 等），这些字段不固定。
-    """
+    """创建新节点及 MD 文件。"""
     ctx = unwrap_library_ctx(user_id)
     if ctx.role != "owner" and data.get("mastery") not in (None, 0):
         detail = log_error(
@@ -977,8 +1240,22 @@ async def create_node(data: dict = Body(...),
         raise HTTPException(status_code=403, detail=detail)
     kg = _open_kg(ctx)
     try:
+        # 同名并轨可能追加正文到已有节点：若命中已有节点且被他人持锁，先拦截防越锁写
+        raw_name = str(data.get("name") or "").strip()
+        if raw_name and hasattr(kg, "find_node_by_name"):
+            subj = kg.node_subject(data) if hasattr(kg, "node_subject") else str(data.get("subject") or "")
+            existing = kg.find_node_by_name(raw_name, subj)
+            if existing is not None:
+                try:
+                    assert_not_locked_by_other(
+                        existing["id"],
+                        library_id=_effective_lib_id(ctx, existing),
+                        actor_id=ctx.actor_id,
+                    )
+                except NodeLockedError as e:
+                    _raise_node_locked(e)
         # 未给 ID 时自动生成；缺 name 时走 KeyError → 400。
-        _, node_data = await _create_node_via_pipeline(kg, data)
+        _, node_data = await _create_node_via_pipeline(kg, data, actor_id=ctx.actor_id, ctx=ctx)
         return {"status": "ok", "node": node_data}
 
     except ValueError as e:
@@ -993,10 +1270,8 @@ async def create_node(data: dict = Body(...),
 async def update_node(node_id: str, data: dict = Body(...),
                       user_id: LibraryContext = Depends(require_library_access("write"))):
     """
-    更新节点信息或 MD 文件内容
-
-    可同时更新节点元数据（name, mastery, etc.）和 MD 内容。
-    兼容 AI function calling 的 update_node_content 调用。
+    更新节点信息或 MD 文件内容（支持编辑锁守卫与乐观并发 `expected_version`，
+    同时改 info + content 时只校验一次版本且只递增一次 `version += 1`）。
     """
     ctx = unwrap_library_ctx(user_id)
     if "mastery" in data and ctx.role != "owner":
@@ -1005,11 +1280,38 @@ async def update_node(node_id: str, data: dict = Body(...),
             context={"library_id": ctx.library_id, "actor_id": ctx.actor_id, "role": ctx.role},
         )
         raise HTTPException(status_code=403, detail=detail)
+
+    raw_exp = data.get("expected_version")
+    expected_version: int | None = None
+    if raw_exp is not None:
+        if isinstance(raw_exp, bool):
+            raise HTTPException(status_code=400, detail="expected_version 必须为整数")
+        try:
+            expected_version = int(raw_exp)
+        except (TypeError, ValueError) as e:
+            raise HTTPException(status_code=400, detail="expected_version 必须为整数") from e
+
+    op = data.get("op", "replace")
+    if "content" in data:
+        if not isinstance(data["content"], str):
+            raise HTTPException(status_code=400, detail="content 必须为字符串")
+        if op not in ("replace", "append"):
+            raise HTTPException(status_code=400, detail=f"不支持的写入模式：{op}，仅支持 replace 和 append")
+
     kg = _open_kg(ctx)
     try:
         node = kg.get_node(node_id)
         if node is None:
             raise HTTPException(status_code=404, detail=f"节点不存在：{node_id}")
+
+        try:
+            assert_not_locked_by_other(
+                node_id,
+                library_id=_effective_lib_id(ctx, node),
+                actor_id=ctx.actor_id,
+            )
+        except NodeLockedError as e:
+            _raise_node_locked(e)
 
         # 更新元数据字段
         update_data = {}
@@ -1017,23 +1319,59 @@ async def update_node(node_id: str, data: dict = Body(...),
         for key in updatable:
             if key in data:
                 update_data[key] = data[key]
-        if update_data:
-            kg.update_node_info(node_id, update_data)
 
-        # 更新 MD 内容（如果提供了）—— 统一走 kg.update_node_content() 权限保护
-        if "content" in data:
-            kg.update_node_content(
-                node_id,
-                data["content"],
-                mode=data.get("op", "replace"),
-                caller="human",
-            )
+        has_content = "content" in data
+        try:
+            if update_data and has_content:
+                # 在单一 BEGIN IMMEDIATE 事务内原子完成元数据 + 正文 + 单次 CAS version += 1
+                new_ver = kg.update_node_info_and_content(
+                    node_id,
+                    update_data,
+                    data["content"],
+                    mode=op,
+                    caller="human",
+                    actor_id=ctx.actor_id,
+                    expected_version=expected_version,
+                )
+            elif update_data:
+                new_ver = kg.update_node_info(
+                    node_id,
+                    update_data,
+                    actor_id=ctx.actor_id,
+                    expected_version=expected_version,
+                    bump_version=True,
+                )
+            elif has_content:
+                new_ver = kg.update_node_content(
+                    node_id,
+                    data["content"],
+                    mode=op,
+                    caller="human",
+                    actor_id=ctx.actor_id,
+                    expected_version=expected_version,
+                    bump_version=True,
+                )
+            else:
+                cur_ver = int(node.get("version") or 1)
+                if expected_version is not None and cur_ver != expected_version:
+                    raise VersionConflictError(node_id, expected_version, cur_ver)
+                new_ver = cur_ver
+        except VersionConflictError as e:
+            _raise_version_conflict(e)
+
+        if has_content:
             # P0-1 改正文即重索引：否则按需检索里一直是旧正文
             from app.core.rag.node_indexer import flush
             await flush(ctx.owner_id, kg)
 
-        broadcast(GRAPH_UPDATED)
-        return {"status": "ok"}
+        _notify_graph_updated(ctx, {"node_id": node_id})
+        umap = _lookup_usernames(kg, [ctx.actor_id])
+        return {
+            "status": "ok",
+            "version": new_ver,
+            "updated_by": ctx.actor_id,
+            "updated_by_name": _display_username(ctx.actor_id, umap),
+        }
     finally:
         kg.close()
 
@@ -1042,23 +1380,47 @@ async def update_node(node_id: str, data: dict = Body(...),
 async def update_node_info(node_id: str, request: UpdateNodeInfoRequest,
                            user_id: LibraryContext = Depends(require_library_access("write"))):
     """
-    更新节点的名称和标签（不改变 MD 内容）
-
-    请求体: {"name": "新名称", "tags": ["新标签1", "新标签2"]}
-    至少提供 name 或 tags 之一。
+    更新节点的名称和标签（不改变 MD 内容；支持编辑锁与乐观并发 expected_version）。
     """
     ctx = unwrap_library_ctx(user_id)
-    data = request.model_dump(exclude_none=True)
+    expected_version = request.expected_version
+    data = request.model_dump(exclude_none=True, exclude={"expected_version"})
     if not data:
         raise HTTPException(status_code=400, detail="至少需要提供 name 或 tags")
 
     kg = _open_kg(ctx)
     try:
-        if kg.get_node(node_id) is None:
+        node = kg.get_node(node_id)
+        if node is None:
             raise HTTPException(status_code=404, detail=f"节点不存在：{node_id}")
-        kg.update_node_info(node_id, data)
-        broadcast(GRAPH_UPDATED)
-        return {"status": "ok", "node_id": node_id, "updated": list(data.keys())}
+        try:
+            assert_not_locked_by_other(
+                node_id,
+                library_id=_effective_lib_id(ctx, node),
+                actor_id=ctx.actor_id,
+            )
+        except NodeLockedError as e:
+            _raise_node_locked(e)
+        try:
+            new_ver = kg.update_node_info(
+                node_id,
+                data,
+                actor_id=ctx.actor_id,
+                expected_version=expected_version,
+                bump_version=True,
+            )
+        except VersionConflictError as e:
+            _raise_version_conflict(e)
+        _notify_graph_updated(ctx, {"node_id": node_id})
+        umap = _lookup_usernames(kg, [ctx.actor_id])
+        return {
+            "status": "ok",
+            "node_id": node_id,
+            "updated": list(data.keys()),
+            "version": new_ver,
+            "updated_by": ctx.actor_id,
+            "updated_by_name": _display_username(ctx.actor_id, umap),
+        }
     except ValueError as e:
         raise HTTPException(status_code=404, detail=str(e))
     finally:
@@ -1067,17 +1429,54 @@ async def update_node_info(node_id: str, request: UpdateNodeInfoRequest,
 
 @router.delete("/knowledge/node/{node_id}")
 async def delete_node(node_id: str,
+                      expected_version: int | None = Query(default=None),
                       user_id: LibraryContext = Depends(require_library_access("write"))):
     """
-    删除节点：移除节点、删除 MD 文件、移除所有关联边
-
-    返回: {"deleted": true, "removed_edges": 3}
+    删除节点：移除节点、删除 MD 文件、移除所有关联边与级联编辑锁。
     """
     ctx = unwrap_library_ctx(user_id)
+    exp_ver = _normalize_optional_int(expected_version)
     kg = _open_kg(ctx)
     try:
-        removed_edges = kg.remove_node(node_id)   # 含 RAG 索引清理（收口在 kg 层）
-        broadcast(GRAPH_UPDATED)
+        node = kg.get_node(node_id)
+        if node is None:
+            raise HTTPException(status_code=404, detail=f"节点不存在：{node_id}")
+        effective_lib = _effective_lib_id(ctx, node)
+        lock_state = get_node_lock(node_id, library_id=effective_lib, actor_id=ctx.actor_id)
+        if lock_state.get("locked") and not lock_state.get("is_mine"):
+            _raise_node_locked(
+                NodeLockedError(
+                    node_id=node_id,
+                    holder_id=int(lock_state["holder_id"]),
+                    holder_name=str(lock_state.get("holder_name") or ""),
+                    ttl_seconds=max(1, int(lock_state.get("ttl_seconds") or 1)),
+                )
+            )
+        had_active_lock = bool(effective_lib and lock_state.get("locked"))
+        try:
+            removed_edges = kg.remove_node(node_id, expected_version=exp_ver)   # 含 RAG 索引与级联锁清理
+        except VersionConflictError as e:
+            _raise_version_conflict(e)
+
+        if had_active_lock and effective_lib:
+            notify_library_members(
+                effective_lib,
+                NODE_LOCK_CHANGED,
+                {
+                    "library_id": effective_lib,
+                    "node_id": node_id,
+                    "section_id": "",
+                    "locked": False,
+                    "holder_id": None,
+                    "holder_name": "",
+                    "expires_at": "",
+                    "ttl_seconds": 0,
+                    "reason": "node_deleted",
+                },
+                exclude_user_id=ctx.actor_id,
+                persist=False,
+            )
+        _notify_graph_updated(ctx, {"node_id": node_id})
         return {"deleted": True, "node_id": node_id, "removed_edges": removed_edges}
     except ValueError as e:
         raise HTTPException(status_code=404, detail=str(e))
@@ -1102,7 +1501,7 @@ async def create_edge(data: dict = Body(...),
     kg = _open_kg(ctx)
     try:
         kg.add_edge(data)
-        broadcast(GRAPH_UPDATED)
+        _notify_graph_updated(ctx)
         return {"status": "ok", "edge": data}
     except ValueError as e:
         # 判断是否是重复边错误
@@ -1139,7 +1538,7 @@ async def update_edge(edge_id: int, request: UpdateEdgeRequest,
             if e["id"] == edge_id:
                 updated_edge = e
                 break
-        broadcast(GRAPH_UPDATED)
+        _notify_graph_updated(ctx)
         return {"status": "ok", "edge_id": edge_id, "edge": updated_edge}
     except ValueError as e:
         msg = str(e)
@@ -1163,7 +1562,7 @@ async def delete_edge(edge_id: int,
     kg = _open_kg(ctx)
     try:
         kg.remove_edge_by_id(edge_id)
-        broadcast(GRAPH_UPDATED)
+        _notify_graph_updated(ctx)
         return {"deleted": True, "edge_id": edge_id}
     except ValueError as e:
         raise HTTPException(status_code=404, detail=str(e))
@@ -1208,7 +1607,7 @@ async def decompose_question(request: DecomposeRequest,
             # P0-1 创建即入索引：骨架节点也登记（摘要行 + 节点名可被检索）
             from app.core.rag.node_indexer import flush
             await flush(kg.user_id, kg)
-            broadcast(GRAPH_UPDATED)
+            _notify_graph_updated(ctx)
 
         return {
             "target": result["target"],
