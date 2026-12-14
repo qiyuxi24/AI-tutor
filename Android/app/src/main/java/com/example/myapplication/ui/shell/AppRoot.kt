@@ -172,6 +172,9 @@ fun AppScaffold(
         if (current != TabDestination.Chat && drawerState.isOpen) {
             drawerState.close()
         }
+        if (current != TabDestination.Messages) {
+            imViewModel.dismissStatusMessage()
+        }
     }
 
     ModalNavigationDrawer(
@@ -395,7 +398,7 @@ private fun AppScaffoldContent(
                             state = imState,
                             repository = imRepository,
                             userLibraries = libraryState.libraries,
-                            onBack = imViewModel::closeConversation,
+                            onBack = { imViewModel.closeConversation() },
                             onLoadOlder = imViewModel::loadOlderMessages,
                             onListAtBottomChanged = imViewModel::onListAtBottomChanged,
                             onComposerTextChange = imViewModel::onComposerTextChange,
@@ -416,12 +419,12 @@ private fun AppScaffoldContent(
                             onAddGroupMembers = { names -> imViewModel.addMembersToActiveGroup(usernames = names) },
                             onRemoveGroupMember = { uid ->
                                 imViewModel.removeMemberFromActiveGroup(uid) {
-                                    imViewModel.closeConversation()
+                                    imViewModel.closeConversation(preserveStatusMessage = true)
                                 }
                             },
                             onDissolveGroup = {
                                 imViewModel.dissolveActiveGroup {
-                                    imViewModel.closeConversation()
+                                    imViewModel.closeConversation(preserveStatusMessage = true)
                                 }
                             },
                             onOpenMemberDm = { uid -> imViewModel.openDm(targetUserId = uid) },

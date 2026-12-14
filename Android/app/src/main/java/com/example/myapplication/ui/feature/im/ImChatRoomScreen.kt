@@ -64,6 +64,8 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.myapplication.data.im.ImAttachmentDownloader
@@ -81,6 +83,7 @@ import com.example.myapplication.ui.components.AppCircularProgress
 import com.example.myapplication.ui.theme.AppDimens
 import com.example.myapplication.ui.theme.AppShapes
 import com.example.myapplication.ui.theme.AppTheme
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.io.InputStream
 
@@ -140,6 +143,37 @@ fun ImChatRoomScreen(
     var downloadingAttId by remember { mutableStateOf<String?>(null) }
 
     BackHandler(enabled = true) { onBack() }
+
+    LaunchedEffect(state.statusMessage) {
+        if (state.statusMessage != null) {
+            delay(3_000L)
+            onDismissStatus()
+        }
+    }
+
+    // 驱动输入框 TextFieldValue：仅在 LaunchedEffect 中响应版本递增做编程同步，
+    // 绝不在组合体内直接写 state 或强覆盖文本，避免打断快速输入与中文拼音 IME 组合态。
+    var composerFieldValue by remember(state.activeConversationId) {
+        mutableStateOf(
+            TextFieldValue(
+                text = state.composerText,
+                selection = TextRange(state.composerText.length),
+            ),
+        )
+    }
+    var appliedSelectionVersion by remember(state.activeConversationId) {
+        mutableStateOf(state.composerSelectionVersion)
+    }
+    LaunchedEffect(state.activeConversationId, state.composerSelectionVersion) {
+        if (appliedSelectionVersion != state.composerSelectionVersion) {
+            appliedSelectionVersion = state.composerSelectionVersion
+            val safeOffset = state.composerCursorOffset.coerceIn(0, state.composerText.length)
+            composerFieldValue = TextFieldValue(
+                text = state.composerText,
+                selection = TextRange(safeOffset),
+            )
+        }
+    }
 
     // 图片选择器（流式读取，不将整张图加载进堆内存）
     val imagePicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
@@ -600,14 +634,20 @@ fun ImChatRoomScreen(
                             .padding(horizontal = 12.dp, vertical = 10.dp),
                     ) {
                         BasicTextField(
-                            value = state.composerText,
-                            onValueChange = onComposerTextChange,
+                            value = composerFieldValue,
+                            onValueChange = { next ->
+                                val prevText = composerFieldValue.text
+                                composerFieldValue = next
+                                if (next.text != prevText) {
+                                    onComposerTextChange(next.text)
+                                }
+                            },
                             maxLines = 4,
                             textStyle = MaterialTheme.typography.bodyLarge.copy(color = colors.textPrimary),
                             cursorBrush = SolidColor(colors.purple),
                             modifier = Modifier.fillMaxWidth(),
                             decorationBox = { inner ->
-                                if (state.composerText.isEmpty()) {
+                                if (composerFieldValue.text.isEmpty()) {
                                     Text(
                                         text = if (isGroupLike) "输入消息，键入 @ 提及成员…" else "输入消息…",
                                         style = MaterialTheme.typography.bodyMedium,

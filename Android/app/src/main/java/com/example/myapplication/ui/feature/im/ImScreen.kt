@@ -48,6 +48,7 @@ import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.material3.pulltorefresh.PullToRefreshDefaults
 import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -72,6 +73,7 @@ import com.example.myapplication.ui.shell.formatBottomBarBadge
 import com.example.myapplication.ui.theme.AppDimens
 import com.example.myapplication.ui.theme.AppShapes
 import com.example.myapplication.ui.theme.AppTheme
+import kotlinx.coroutines.delay
 
 /**
  * 「消息」主界面：顶部「消息 / 通讯录」切换、会话筛选列表、用户搜索、好友申请、好友列表与内联隐私双开关。
@@ -106,6 +108,13 @@ fun ImScreen(
     var friendToDelete by remember { mutableStateOf<ImFriendDto?>(null) }
     var friendRequestTarget by remember { mutableStateOf<ImUserSearchItemDto?>(null) }
     var friendRequestNote by remember { mutableStateOf("") }
+
+    LaunchedEffect(state.statusMessage) {
+        if (state.statusMessage != null) {
+            delay(3_000L)
+            onDismissStatusMessage()
+        }
+    }
 
     Column(
         modifier = modifier
@@ -533,51 +542,63 @@ private fun ConversationItemCard(
             verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
             Row(
+                modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Text(
-                    text = conversation.resolvedTitle(),
-                    style = MaterialTheme.typography.titleSmall,
-                    color = colors.textPrimary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f, fill = false),
-                )
-                if (typeTag != null) {
-                    Box(
-                        modifier = Modifier
-                            .clip(AppShapes.extraSmall)
-                            .background(colors.soft)
-                            .padding(horizontal = 6.dp, vertical = 1.dp),
-                    ) {
-                        Text(
-                            text = typeTag,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = colors.purpleDeep,
-                        )
+                Row(
+                    modifier = Modifier.weight(1f),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Text(
+                        text = conversation.resolvedTitle(),
+                        style = MaterialTheme.typography.titleSmall,
+                        color = colors.textPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false),
+                    )
+                    if (typeTag != null) {
+                        Box(
+                            modifier = Modifier
+                                .clip(AppShapes.extraSmall)
+                                .background(colors.soft)
+                                .padding(horizontal = 6.dp, vertical = 1.dp),
+                        ) {
+                            Text(
+                                text = typeTag,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = colors.purpleDeep,
+                                maxLines = 1,
+                                softWrap = false,
+                            )
+                        }
+                    }
+                    if (conversation.archived) {
+                        Box(
+                            modifier = Modifier
+                                .clip(AppShapes.extraSmall)
+                                .background(colors.fill)
+                                .padding(horizontal = 6.dp, vertical = 1.dp),
+                        ) {
+                            Text(
+                                text = "已归档",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = colors.textHint,
+                                maxLines = 1,
+                                softWrap = false,
+                            )
+                        }
                     }
                 }
-                if (conversation.archived) {
-                    Box(
-                        modifier = Modifier
-                            .clip(AppShapes.extraSmall)
-                            .background(colors.fill)
-                            .padding(horizontal = 6.dp, vertical = 1.dp),
-                    ) {
-                        Text(
-                            text = "已归档",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = colors.textHint,
-                        )
-                    }
-                }
-                Spacer(Modifier.weight(1f))
                 if (timeText.isNotBlank()) {
                     Text(
                         text = timeText,
                         style = MaterialTheme.typography.labelSmall,
                         color = colors.textHint,
+                        maxLines = 1,
+                        softWrap = false,
                     )
                 }
             }

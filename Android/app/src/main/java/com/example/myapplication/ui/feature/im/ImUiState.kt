@@ -68,6 +68,8 @@ data class ImUiState(
     val messagesError: String? = null,
     // 输入区、引用、@提及
     val composerText: String = "",
+    val composerCursorOffset: Int = 0,
+    val composerSelectionVersion: Long = 0L,
     val replyTarget: ImMessageDto? = null,
     val mentionUserIds: List<Long> = emptyList(),
     val mentionAll: Boolean = false,

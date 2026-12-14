@@ -729,6 +729,69 @@ class ImViewModelTest {
         assertTrue(cleanLong.endsWith(".docx"))
     }
 
+    @Test
+    fun `addMentionMember 与 selectMentionAll 推进 composerCursorOffset 与版本到文本末尾，发送后归零`() {
+        val api = FakeImApi()
+        val sse = FakeRealtimeClient()
+        val scope = testScope()
+        val repo = ImRepository(imApi = api, realtimeClient = sse, scope = scope)
+        repo.start("alice")
+        val vm = ImViewModel(repository = repo, ownerUserName = "alice", scopeOverride = scope)
+
+        vm.openConversation("conv_grp_1")
+        val initialVer = vm.uiState.value.composerSelectionVersion
+
+        // 1. 键入 "@" 后选择成员 im_web -> 文本为 "@im_web "，光标落在末尾（length = 8）且版本号递增
+        vm.onComposerTextChange("@")
+        vm.addMentionMember(ImMemberDto(9L, "im_web", "member"))
+        assertEquals("@im_web ", vm.uiState.value.composerText)
+        assertEquals("@im_web ".length, vm.uiState.value.composerCursorOffset)
+        assertTrue(vm.uiState.value.composerSelectionVersion > initialVer)
+
+        val verAfterMember = vm.uiState.value.composerSelectionVersion
+        // 2. 继续选择 @所有人 -> 文本追加 "@所有人 "，光标推进到新文本末尾且版本号再次递增
+        vm.selectMentionAll()
+        assertEquals("@im_web @所有人 ", vm.uiState.value.composerText)
+        assertEquals("@im_web @所有人 ".length, vm.uiState.value.composerCursorOffset)
+        assertTrue(vm.uiState.value.composerSelectionVersion > verAfterMember)
+
+        val verAfterAll = vm.uiState.value.composerSelectionVersion
+        // 3. 发送消息后清空输入框，光标归 0 且版本号递增
+        vm.sendTextMessage()
+        assertEquals("", vm.uiState.value.composerText)
+        assertEquals(0, vm.uiState.value.composerCursorOffset)
+        assertTrue(vm.uiState.value.composerSelectionVersion > verAfterAll)
+    }
+
+    @Test
+    fun `切换 Tab、进入会话与退出会话均自动清除遗留的 statusMessage`() {
+        val api = FakeImApi()
+        val sse = FakeRealtimeClient()
+        val scope = testScope()
+        val repo = ImRepository(imApi = api, realtimeClient = sse, scope = scope)
+        repo.start("alice")
+        val vm = ImViewModel(repository = repo, ownerUserName = "alice", scopeOverride = scope)
+
+        vm.showStatusMessage("好友申请已发送")
+        assertEquals("好友申请已发送", vm.uiState.value.statusMessage)
+        vm.selectTab(ImMainTab.Contacts)
+        assertNull("切换消息/通讯录 Tab 应清除旧状态提示", vm.uiState.value.statusMessage)
+
+        vm.showStatusMessage("已同意好友申请")
+        vm.openConversation("conv_grp_1")
+        assertNull("进入会话应清除旧状态提示", vm.uiState.value.statusMessage)
+
+        vm.showStatusMessage("消息已撤回")
+        assertEquals("消息已撤回", vm.uiState.value.statusMessage)
+        vm.closeConversation()
+        assertNull("返回会话列表应清除旧状态提示", vm.uiState.value.statusMessage)
+
+        vm.openConversation("conv_grp_1")
+        vm.showStatusMessage("群聊已解散")
+        vm.closeConversation(preserveStatusMessage = true)
+        assertEquals("退群或解散返回列表时应保留终态提示供 3 秒自动消隐", "群聊已解散", vm.uiState.value.statusMessage)
+    }
+
     companion object {
         private fun sampleConv(
             id: String,

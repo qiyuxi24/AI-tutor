@@ -124,7 +124,7 @@ class ImViewModel(
     // ── 顶部 Tab 与筛选 ──────────────────────────────────────────
 
     fun selectTab(tab: ImMainTab) {
-        _uiState.update { it.copy(selectedTab = tab) }
+        _uiState.update { it.copy(selectedTab = tab, statusMessage = null) }
         if (tab == ImMainTab.Contacts) {
             scope.launch {
                 repository.refreshFriends()
@@ -426,6 +426,8 @@ class ImViewModel(
                 isLoadingMessages = true,
                 messagesError = null,
                 composerText = "",
+                composerCursorOffset = 0,
+                composerSelectionVersion = cur.composerSelectionVersion + 1L,
                 replyTarget = null,
                 mentionUserIds = emptyList(),
                 mentionAll = false,
@@ -433,6 +435,7 @@ class ImViewModel(
                 isAtBottom = true,
                 hasUnreadBelow = false,
                 groupActionError = null,
+                statusMessage = null,
             )
         }
 
@@ -453,7 +456,7 @@ class ImViewModel(
         }
     }
 
-    fun closeConversation() {
+    fun closeConversation(preserveStatusMessage: Boolean = false) {
         openRoomJob?.cancel()
         loadOlderJob?.cancel()
         repository.setActiveConversation(null)
@@ -464,6 +467,8 @@ class ImViewModel(
                 activeMessages = emptyList(),
                 activeMembers = emptyList(),
                 composerText = "",
+                composerCursorOffset = 0,
+                composerSelectionVersion = it.composerSelectionVersion + 1L,
                 replyTarget = null,
                 mentionUserIds = emptyList(),
                 mentionAll = false,
@@ -471,6 +476,7 @@ class ImViewModel(
                 hasUnreadBelow = false,
                 messagesError = null,
                 groupActionError = null,
+                statusMessage = if (preserveStatusMessage) it.statusMessage else null,
             )
         }
     }
@@ -549,6 +555,8 @@ class ImViewModel(
             }
             cur.copy(
                 composerText = nextText,
+                composerCursorOffset = nextText.length,
+                composerSelectionVersion = cur.composerSelectionVersion + 1L,
                 mentionUserIds = nextIds,
                 showMentionPicker = false,
             )
@@ -566,6 +574,8 @@ class ImViewModel(
             }
             cur.copy(
                 composerText = nextText,
+                composerCursorOffset = nextText.length,
+                composerSelectionVersion = cur.composerSelectionVersion + 1L,
                 mentionAll = true,
                 showMentionPicker = false,
             )
@@ -856,6 +866,12 @@ class ImViewModel(
                     cur.copy(
                         isSending = false,
                         composerText = if (clearComposer) "" else cur.composerText,
+                        composerCursorOffset = if (clearComposer) 0 else cur.composerCursorOffset,
+                        composerSelectionVersion = if (clearComposer) {
+                            cur.composerSelectionVersion + 1L
+                        } else {
+                            cur.composerSelectionVersion
+                        },
                         replyTarget = null,
                         mentionUserIds = if (clearComposer) emptyList() else cur.mentionUserIds,
                         mentionAll = if (clearComposer) false else cur.mentionAll,
