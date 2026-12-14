@@ -24,6 +24,7 @@ def _isolate(monkeypatch):
     monkeypatch.setattr(video_import.bili_login, "saved", lambda: False)
     from app.core import net_guard
     monkeypatch.setattr(net_guard, "is_blocked_url", lambda url: None)
+    monkeypatch.setattr(video_import, "is_blocked_url", lambda url: None)
 
 
 def _frame(path: Path, color: int) -> Path:

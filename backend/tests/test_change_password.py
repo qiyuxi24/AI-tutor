@@ -41,6 +41,7 @@ def api(tmp_path, monkeypatch):
 def _make_client(tmp_path, monkeypatch) -> TestClient:
     from app.main import app
     import app.api.v1.auth as auth_api
+    from app.core import auth as auth_core
 
     db = tmp_path / "users.db"
     conn = sqlite3.connect(str(db))
@@ -57,6 +58,9 @@ def _make_client(tmp_path, monkeypatch) -> TestClient:
     conn.commit()
     conn.close()
     monkeypatch.setattr(auth_api, "DB_PATH", str(db))
+    # 鉴权层（get_current_user → _ensure_user_active）独立查库，须与注册库指向同一 tmp 文件；
+    # 否则在干净 CI（无 data/knowledge/knowledge.db）下报 OperationalError 500。
+    monkeypatch.setattr(auth_core, "_users_db_path", lambda: db)
     monkeypatch.setattr(auth_api.login_rate_limiter, "is_allowed", lambda ip: True)
     return TestClient(app)
 
