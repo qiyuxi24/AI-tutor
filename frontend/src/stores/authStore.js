@@ -4,6 +4,7 @@ import { apiClient } from '../api/index.js'
 import { setActiveLibraryId } from '../api/libraryContext.js'
 import { useChatStore } from './chatStore.js'
 import { useLibraryStore } from './libraryStore.js'
+import { useImStore } from './imStore.js'
 import { encryptPassword } from '../utils/crypto.js'
 import { formatError } from '../utils/errorCodes.js'
 
@@ -49,6 +50,11 @@ export const useAuthStore = defineStore('auth', () => {
     } else {
       localStorage.removeItem(STORAGE_KEY_USER)
     }
+    try {
+      useImStore().setCurrentUserId(newUser?.id ?? newUser?.user_id ?? null)
+    } catch {
+      // 无活跃 pinia 时忽略
+    }
   }
 
   // ─── 带传输加密的请求（密码 RSA 加密后提交） ───
@@ -84,6 +90,14 @@ export const useAuthStore = defineStore('auth', () => {
     }
   }
 
+  function _resetImState() {
+    try {
+      useImStore().reset()
+    } catch {
+      // 无活跃 pinia 时忽略
+    }
+  }
+
   // ─── 注册 ───
   async function register(username, password) {
     loginError.value = ''
@@ -91,6 +105,7 @@ export const useAuthStore = defineStore('auth', () => {
       const { data } = await _postEncrypted(
         '/api/v1/auth/register', _credentialBody(username, password))
       _resetLibraryState()
+      _resetImState()
       setToken(data.token)
       setUser(data.user)
       return true
@@ -107,6 +122,7 @@ export const useAuthStore = defineStore('auth', () => {
       const { data } = await _postEncrypted(
         '/api/v1/auth/login', _credentialBody(username, password))
       _resetLibraryState()
+      _resetImState()
       setToken(data.token)
       setUser(data.user)
       return true
@@ -135,6 +151,7 @@ export const useAuthStore = defineStore('auth', () => {
     setToken(null)
     setUser(null)
     _resetLibraryState()
+    _resetImState()
     // 会话没了，常驻 SSE 必须一起断（A3-1）：它带着 token 走 query，
     // 不清就会拿一个已失效的 token 无限重连（后端 401 → onerror → 再连）。
     // chatStore 不反向静态依赖本模块，故直接引入；调用点（401 处理 / onMounted）

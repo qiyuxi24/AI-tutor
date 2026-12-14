@@ -32,6 +32,7 @@ import { ref, computed } from 'vue'
 import { ElMessage } from 'element-plus'
 import { sendMessageStream, apiClient } from '../api/index.js'
 import { useLibraryStore } from './libraryStore.js'
+import { useImStore } from './imStore.js'
 // 注：空回复文案改用 E-CLIENT-008（`clientError('CHAT_EMPTY')`）——比通用 E-COMM-007
 // 更准确，且直接指向「可重试」；因此不再需要 fmt / ErrorDefs。
 import { clientError } from '../utils/errorCodes.js'
@@ -135,6 +136,7 @@ function todayLabel(date) {
 
 export const useChatStore = defineStore('chat', () => {
   const libraryStore = useLibraryStore()
+  const imStore = useImStore()
   // ─── 对话状态 ───
   const conversations = ref([])
   const currentId = ref(null)
@@ -857,8 +859,10 @@ export const useChatStore = defineStore('chat', () => {
     // 建图状态：与上面两组**无数据依赖**，只写 graphGenerating / graphBuildProgress。
     // 建图是后台任务：刷新后要问一次"还在跑吗"，否则按钮显示空闲、用户再点撞 409。
     const buildStatusGroup = restoreGraphBuildStatus()
+    // IM 初始会话与未读角标：仅在已持有 token 时并发拉取（未登录零请求、零定时器）。
+    const imGroup = localStorage.getItem('ai_tutor_token') ? imStore.init() : Promise.resolve()
 
-    await Promise.all([sessionGroup, subjectGroup, buildStatusGroup])
+    await Promise.all([sessionGroup, subjectGroup, buildStatusGroup, imGroup])
 
     // 切库联动：切库时清空对话选区并刷新新库学科与图谱（由 libraryStore 按 key 注册，无反向依赖）
     libraryStore.registerAfterSwitchHandler('chat', async () => {
@@ -873,6 +877,7 @@ export const useChatStore = defineStore('chat', () => {
     // （init = "开始工作"的唯一入口，顺带解除 dispose/disconnectSSE 的永久断开，
     //  否则开发态 HMR 重挂 HomeView 后就再也连不上了）
     sseStopped = false
+    hasConnectedOnce = false
     connectSSE()
     // 回前台补偿：切回标签页时补拉一次（后台冻结/睡眠期间推的事件可能没人接）
     _installAppearListener()
@@ -885,6 +890,7 @@ export const useChatStore = defineStore('chat', () => {
   // 判据只能是它变了：断线重连成功与"后端重载"不是同一件事（TODO §2 P1）。
   let sseBootId = null
   let sseStopped = false   // 已显式断开（登出 / 视图卸载）→ 禁止一切（重）连接
+  let hasConnectedOnce = false   // 区分首连与断线重连：防首连双拉 IM 会话
   let sseReconnectDelay = SSE_RECONNECT_BASE_MS
 
   /** 关连接 + 清重连定时器（只清资源，不改"是否允许连接"的意愿） */
@@ -936,12 +942,18 @@ export const useChatStore = defineStore('chat', () => {
       const url = `/api/v1/knowledge/events?token=${encodeURIComponent(token)}`
       sseSource = new EventSource(url)
       sseSource.onopen = () => {
+        const isReconnect = hasConnectedOnce
+        hasConnectedOnce = true
         sseReconnectDelay = SSE_RECONNECT_BASE_MS   // 连上了 → 退避复位
         // 首连与重连都要补拉离线通知（A2-3）：出题是后台任务（~40s 才回），
         // 断线窗口里产生的 quiz_ready 只能靠后端落库那条路救回来。
         fetchPendingNotices()
         // 首连只记 boot_id；之后每次连上比一次，变了才是真重载。
         _checkBackendBoot()
+        // 仅在断线重连后执行 IM 增量与撤回补偿（首连已由 init() 拉过，避免双拉）。
+        if (isReconnect) {
+          imStore.syncOnReconnect()
+        }
       }
       sseSource.onmessage = (event) => {
         try {
@@ -951,6 +963,14 @@ export const useChatStore = defineStore('chat', () => {
           } else if (data.type === 'node_lock_changed') {
             // 多人共写节点编辑锁变更（瞬态）→ 转发给唯一真源 libraryStore
             libraryStore.applyLockEvent(data)
+          } else if (
+            data.type === 'im_message_created'
+            || data.type === 'im_message_recalled'
+            || data.type === 'im_conversation_updated'
+            || data.type === 'im_friend_event'
+          ) {
+            // IM 实时事件（瞬态，persist=False）→ 转发给唯一真源 imStore
+            imStore.applyEvent(data)
           } else if (data.type === 'quiz_ready') {
             // 对话内出题完成（后台任务，约 40s 后到达）→ 追加一条题目消息
             handleQuizReady(data)
@@ -1163,6 +1183,9 @@ export const useChatStore = defineStore('chat', () => {
     _lastAppearAt = now
     await fetchPendingNotices()
     await refreshGraph()
+    if (localStorage.getItem('ai_tutor_token')) {
+      imStore.syncOnReconnect()
+    }
   }
 
   /** 把"当前活跃实例"登记到唯一的全局监听器上（旧实例自动失效，无需它自己清理）。 */
@@ -1213,6 +1236,7 @@ export const useChatStore = defineStore('chat', () => {
    */
   function disconnectSSE() {
     sseStopped = true
+    hasConnectedOnce = false
     _closeSSE()
   }
 
@@ -1227,6 +1251,7 @@ export const useChatStore = defineStore('chat', () => {
     disconnectSSE()
     _removeAppearListener()
     stopGraphStatusPoll()
+    imStore.clearTimers()
     if (sseSuppressTimer) {
       clearTimeout(sseSuppressTimer)
       sseSuppressTimer = null
