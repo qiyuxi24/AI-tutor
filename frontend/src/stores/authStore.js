@@ -7,6 +7,7 @@ import { useLibraryStore } from './libraryStore.js'
 import { useImStore } from './imStore.js'
 import { encryptPassword } from '../utils/crypto.js'
 import { formatError } from '../utils/errorCodes.js'
+import { clearPlazaCache } from '../utils/plazaCache.js'
 
 const STORAGE_KEY_TOKEN = 'ai_tutor_token'
 const STORAGE_KEY_USER = 'ai_tutor_user'
@@ -83,6 +84,7 @@ export const useAuthStore = defineStore('auth', () => {
 
   function _resetLibraryState() {
     setActiveLibraryId('')
+    clearPlazaCache()
     try {
       useLibraryStore().reset()
     } catch {

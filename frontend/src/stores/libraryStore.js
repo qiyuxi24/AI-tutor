@@ -14,6 +14,7 @@ import { defineStore } from 'pinia'
 import { ref, computed } from 'vue'
 import { listLibraries, forkLibrary, makeIdempotencyKey } from '../api/libraries.js'
 import { setActiveLibraryId } from '../api/libraryContext.js'
+import { clearPlazaCache } from '../utils/plazaCache.js'
 
 function currentUserStorageKey() {
   try {
@@ -247,6 +248,7 @@ export const useLibraryStore = defineStore('library', () => {
   /** 一键 Fork 源库 → 刷新库列表 → 自动切入新库（带稳定 Idempotency-Key） */
   async function forkAndSwitch(sourceLibraryId, payload = {}, idempotencyKey = makeIdempotencyKey('fork')) {
     const { data } = await forkLibrary(sourceLibraryId, payload, idempotencyKey)
+    clearPlazaCache()
     await fetchLibraries()
     const newLib = data?.library
     if (newLib?.id) {
@@ -257,6 +259,7 @@ export const useLibraryStore = defineStore('library', () => {
 
   function reset() {
     clearLockTimers()
+    clearPlazaCache()
     libraries.value = []
     activeLibraryId.value = ''
     defaultLibraryId.value = ''
