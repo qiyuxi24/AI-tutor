@@ -11,6 +11,7 @@ import { searchLibraryNodesForCard } from '../../api/im.js'
 import { listPlazaLibraries } from '../../api/libraries.js'
 import { useLibraryStore } from '../../stores/libraryStore.js'
 import { formatError } from '../../utils/errorCodes.js'
+import { splitDisplaySubjects } from '../../utils/librarySubjects.js'
 import { useModalDialog } from '../../utils/useModalDialog.js'
 import AppIcon from '../AppIcon.vue'
 
@@ -51,6 +52,10 @@ function isLibraryShareable(lib) {
     props.conversation?.type === 'library_group'
     && String(props.conversation?.library_id || '') === String(lib.id || '')
   )
+}
+
+function librarySubjectsOf(lib) {
+  return splitDisplaySubjects(lib, 3)
 }
 
 const mergedLibraries = computed(() => {
@@ -230,13 +235,28 @@ function handleConfirmShare() {
             >
               <div class="im-sc-row-main">
                 <span class="im-sc-name">{{ lib.name }}</span>
-                <span v-if="lib.subject" class="tag tag-sm">{{ lib.subject }}</span>
                 <span
                   class="tag tag-sm"
                   :class="lib.visibility === 'public' ? 'tag-success' : 'tag-warning'"
                 >
                   {{ lib.visibility === 'public' ? '公开' : '私有' }}
                 </span>
+                <div v-if="librarySubjectsOf(lib).all.length" class="im-sc-subjects">
+                  <span
+                    v-for="subj in librarySubjectsOf(lib).visible"
+                    :key="subj"
+                    class="tag tag-primary tag-sm"
+                  >
+                    {{ subj }}
+                  </span>
+                  <span
+                    v-if="librarySubjectsOf(lib).overflowCount > 0"
+                    class="tag tag-plain tag-sm"
+                    :title="librarySubjectsOf(lib).overflowTitle"
+                  >
+                    +{{ librarySubjectsOf(lib).overflowCount }}
+                  </span>
+                </div>
               </div>
               <span v-if="!isLibraryShareable(lib)" class="field-hint">
                 私有库仅限其对应协作群内分享
@@ -449,5 +469,12 @@ function handleConfirmShare() {
 
 .im-sc-name {
   font-weight: 500;
+}
+
+.im-sc-subjects {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
 }
 </style>

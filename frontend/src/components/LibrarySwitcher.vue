@@ -10,6 +10,7 @@
  */
 import { computed, ref } from 'vue'
 import { useLibraryStore } from '../stores/libraryStore.js'
+import { resolveLibrarySubjects, splitDisplaySubjects } from '../utils/librarySubjects.js'
 import AppIcon from './AppIcon.vue'
 
 const emit = defineEmits(['create', 'manage', 'collab', 'join'])
@@ -31,6 +32,16 @@ function roleLabel(role) {
   if (role === 'viewer') return '只读'
   if (role === 'public_viewer') return '公开浏览'
   return ''
+}
+
+function libSubjectsSummary(lib) {
+  return splitDisplaySubjects(lib, 1)
+}
+
+function triggerTitleOf(lib) {
+  if (!lib) return '切换知识库'
+  const subs = resolveLibrarySubjects(lib)
+  return subs.length ? `${lib.name} · ${subs.join('、')}` : lib.name
 }
 
 function closeMenu() {
@@ -79,7 +90,7 @@ function handleKeydown(e) {
         :aria-expanded="menuOpen"
         aria-haspopup="listbox"
         :disabled="switching"
-        :title="activeLib ? `${activeLib.name}${activeLib.subject ? ' · ' + activeLib.subject : ''}` : '切换知识库'"
+        :title="triggerTitleOf(activeLib)"
         @click="toggleMenu"
       >
         <AppIcon class="lib-trigger-icon" :name="activeIcon" :size="14" />
@@ -122,7 +133,16 @@ function handleKeydown(e) {
               <span class="lib-opt-main">
                 <span class="lib-opt-name">{{ lib.name }}</span>
                 <span class="lib-opt-meta">
-                  <template v-if="lib.subject">{{ lib.subject }} · </template>
+                  <template v-if="libSubjectsSummary(lib).visible.length">
+                    <span class="lib-opt-subject" :title="libSubjectsSummary(lib).allTitle">
+                      {{ libSubjectsSummary(lib).visible[0] }}
+                      <span
+                        v-if="libSubjectsSummary(lib).overflowCount > 0"
+                        class="lib-opt-subject-more"
+                      >+{{ libSubjectsSummary(lib).overflowCount }}</span>
+                    </span>
+                    <span> · </span>
+                  </template>
                   {{ lib.node_count ?? 0 }} 点 · {{ lib.doc_count ?? 0 }} 资料
                 </span>
               </span>
@@ -152,6 +172,16 @@ function handleKeydown(e) {
                   <span class="lib-opt-name">{{ lib.name }}</span>
                   <span class="lib-opt-meta">
                     @{{ lib.owner_username || '未知' }} · {{ roleLabel(lib.my_role) }}
+                    <template v-if="libSubjectsSummary(lib).visible.length">
+                      <span> · </span>
+                      <span class="lib-opt-subject" :title="libSubjectsSummary(lib).allTitle">
+                        {{ libSubjectsSummary(lib).visible[0] }}
+                        <span
+                          v-if="libSubjectsSummary(lib).overflowCount > 0"
+                          class="lib-opt-subject-more"
+                        >+{{ libSubjectsSummary(lib).overflowCount }}</span>
+                      </span>
+                    </template>
                   </span>
                 </span>
                 <AppIcon
@@ -364,6 +394,21 @@ function handleKeydown(e) {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.lib-opt-subject {
+  color: var(--color-text-secondary);
+}
+
+.lib-opt-subject-more {
+  display: inline-block;
+  margin-left: 2px;
+  padding: 0 4px;
+  border-radius: var(--radius-xs);
+  background: var(--color-primary-soft);
+  color: var(--color-primary);
+  font-size: 10px;
+  font-weight: 600;
 }
 
 .lib-opt-check {

@@ -16,6 +16,12 @@ import {
 import { useLibraryStore } from '../stores/libraryStore.js'
 import { formatError } from '../utils/errorCodes.js'
 import { confirmAction, notifyError, notifySuccess } from '../utils/feedback.js'
+import {
+  MAX_LIBRARY_SUBJECTS,
+  normalizeSubjectsInput,
+  resolveLibrarySubjects,
+} from '../utils/librarySubjects.js'
+import { clearPlazaCache } from '../utils/plazaCache.js'
 import { useModalDialog } from '../utils/useModalDialog.js'
 import AppIcon from './AppIcon.vue'
 
@@ -40,9 +46,10 @@ const { handleDialogClose } = useModalDialog(
 
 const form = reactive({
   name: '',
-  subject: '',
+  subjects: [],
   description: '',
 })
+const subjectDraft = ref('')
 const saving = ref(false)
 const publishing = ref(false)
 const deleting = ref(false)
@@ -56,19 +63,90 @@ const liveLibrary = computed(() =>
 const isEdit = computed(() => props.mode === 'edit' && !!liveLibrary.value)
 const isPublic = computed(() => liveLibrary.value?.visibility === 'public')
 const isLastOwned = computed(() => libraryStore.ownedLibraries.length <= 1)
+const isSubjectLimitReached = computed(() => form.subjects.length >= MAX_LIBRARY_SUBJECTS)
+const suggestedNodeSubjects = computed(() =>
+  isEdit.value
+    ? normalizeSubjectsInput(liveLibrary.value?.node_subjects || [], { maxCount: Infinity })
+    : [],
+)
+const hasUnselectedNodeSubjects = computed(() =>
+  suggestedNodeSubjects.value.some((s) => !form.subjects.includes(s)),
+)
+
+function addSubjects(rawList) {
+  form.subjects = normalizeSubjectsInput([...form.subjects, ...rawList])
+}
+
+function addSingleSubject(subj) {
+  if (!subj || isSubjectLimitReached.value) return
+  addSubjects([subj])
+}
+
+function removeSubject(subj) {
+  form.subjects = form.subjects.filter((s) => s !== subj)
+}
+
+function commitSubjectDraft() {
+  const raw = subjectDraft.value
+  if (!raw.trim()) {
+    subjectDraft.value = ''
+    return
+  }
+  const tokens = normalizeSubjectsInput(raw, { maxCount: MAX_LIBRARY_SUBJECTS })
+  if (tokens.length) addSubjects(tokens)
+  subjectDraft.value = ''
+}
+
+function handleSubjectKeydown(e) {
+  if (e.isComposing) return
+  if (e.key === 'Enter' || e.key === ',' || e.key === '，') {
+    e.preventDefault()
+    commitSubjectDraft()
+  }
+}
+
+function handleSubjectInput(e) {
+  const val = e?.target?.value ?? subjectDraft.value
+  if (!/[,，]/.test(val)) return
+  const parts = val.split(/[,，]/)
+  const endsWithSep = /[,，]\s*$/.test(val)
+  const completed = endsWithSep ? parts : parts.slice(0, -1)
+  const tail = endsWithSep ? '' : (parts[parts.length - 1] || '')
+  const tokens = normalizeSubjectsInput(completed, { maxCount: MAX_LIBRARY_SUBJECTS })
+  if (tokens.length) addSubjects(tokens)
+  subjectDraft.value = isSubjectLimitReached.value ? '' : tail
+}
+
+function importNodeSubjects() {
+  if (!suggestedNodeSubjects.value.length || isSubjectLimitReached.value) return
+  addSubjects(suggestedNodeSubjects.value)
+}
+
+function buildSubjectsPayload() {
+  if (subjectDraft.value.trim()) {
+    commitSubjectDraft()
+  }
+  const normalized = normalizeSubjectsInput(form.subjects)
+  form.subjects = normalized
+  return {
+    subjects: [...normalized],
+    subject: normalized[0] || '',
+  }
+}
 
 watch(
-  () => [props.visible, props.mode, liveLibrary.value?.id],
-  () => {
-    if (!props.visible) return
+  [() => props.visible, () => props.mode, () => liveLibrary.value?.id],
+  ([vis]) => {
+    if (!vis) return
     formError.value = ''
+    subjectDraft.value = ''
     if (isEdit.value) {
       form.name = liveLibrary.value?.name || ''
-      form.subject = liveLibrary.value?.subject || ''
+      form.subjects = resolveLibrarySubjects(liveLibrary.value)
       form.description = liveLibrary.value?.description || ''
     } else {
       form.name = ''
-      form.subject = ''
+      form.subjects = []
       form.description = ''
     }
   },
@@ -83,13 +161,15 @@ async function handleSubmit() {
   }
   saving.value = true
   formError.value = ''
+  const subjectFields = buildSubjectsPayload()
   try {
     if (isEdit.value) {
       const { data } = await updateLibrary(liveLibrary.value.id, {
         name,
-        subject: form.subject.trim(),
+        ...subjectFields,
         description: form.description.trim(),
       })
+      clearPlazaCache()
       await libraryStore.fetchLibraries()
       notifySuccess('知识库信息已更新')
       emit('updated', data)
@@ -97,7 +177,7 @@ async function handleSubmit() {
     } else {
       const { data } = await createLibrary({
         name,
-        subject: form.subject.trim(),
+        ...subjectFields,
         description: form.description.trim(),
       })
       await libraryStore.fetchLibraries()
@@ -127,14 +207,17 @@ async function handleToggleVisibility() {
       )
       if (!ok) return
       const { data } = await unpublishLibrary(target.id)
+      clearPlazaCache()
       await libraryStore.fetchLibraries()
       notifySuccess('已撤回为私有知识库')
       emit('updated', data)
     } else {
+      const subjectFields = buildSubjectsPayload()
       const { data } = await publishLibrary(target.id, {
-        subject: form.subject.trim(),
+        ...subjectFields,
         description: form.description.trim(),
       })
+      clearPlazaCache()
       await libraryStore.fetchLibraries()
       notifySuccess('已发布到知识库广场')
       emit('updated', data)
@@ -160,6 +243,7 @@ async function handleDelete() {
   formError.value = ''
   try {
     await deleteLibrary(targetId)
+    clearPlazaCache()
     await libraryStore.fetchLibraries()
     notifySuccess(`已删除知识库「${targetName}」`)
     emit('deleted', targetId)
@@ -208,15 +292,87 @@ async function handleDelete() {
         </div>
 
         <div class="field">
-          <label class="field-label" for="lm-subject">学科标签（选填）</label>
-          <input
-            id="lm-subject"
-            v-model="form.subject"
-            type="text"
-            class="input-default"
-            maxlength="100"
-            placeholder="例如：计算机科学、高等数学、数据结构"
-          />
+          <div class="lm-field-head">
+            <label class="field-label" for="lm-subject-input">学科标签（选填）</label>
+            <span class="lm-subject-counter" :class="{ 'is-full': isSubjectLimitReached }">
+              {{ form.subjects.length }}/{{ MAX_LIBRARY_SUBJECTS }}
+            </span>
+          </div>
+
+          <div v-if="form.subjects.length" class="lm-subject-chips" role="list" aria-label="已选学科标签">
+            <span
+              v-for="subj in form.subjects"
+              :key="subj"
+              class="tag tag-primary tag-sm lm-subject-chip"
+              role="listitem"
+            >
+              <span class="lm-subject-chip-text">{{ subj }}</span>
+              <button
+                type="button"
+                class="lm-chip-remove"
+                :aria-label="`移除学科 ${subj}`"
+                @click="removeSubject(subj)"
+              >
+                <AppIcon name="x" :size="11" />
+              </button>
+            </span>
+          </div>
+
+          <div class="lm-subject-input-row">
+            <input
+              id="lm-subject-input"
+              v-model="subjectDraft"
+              type="text"
+              class="input-default"
+              maxlength="160"
+              :disabled="isSubjectLimitReached"
+              :placeholder="
+                isSubjectLimitReached
+                  ? '已达上限（最多 5 个学科标签）'
+                  : '输入学科名，按回车或逗号添加（每个最多 24 字）'
+              "
+              @keydown="handleSubjectKeydown"
+              @input="handleSubjectInput"
+            />
+            <button
+              type="button"
+              class="btn btn-secondary btn-sm lm-subject-add-btn"
+              :disabled="isSubjectLimitReached || !subjectDraft.trim()"
+              @click="commitSubjectDraft"
+            >
+              <AppIcon name="plus" :size="13" />
+              <span>添加</span>
+            </button>
+          </div>
+
+          <div v-if="suggestedNodeSubjects.length" class="lm-suggestions">
+            <div class="lm-suggestions-head">
+              <span class="field-hint">库内知识点学科</span>
+              <button
+                type="button"
+                class="btn btn-ghost btn-sm lm-import-btn"
+                :disabled="isSubjectLimitReached || !hasUnselectedNodeSubjects"
+                @click="importNodeSubjects"
+              >
+                <AppIcon name="layers" :size="12" />
+                <span>导入库内学科</span>
+              </button>
+            </div>
+            <div class="lm-suggest-list">
+              <button
+                v-for="subj in suggestedNodeSubjects"
+                :key="subj"
+                type="button"
+                class="lm-suggest-chip"
+                :class="{ selected: form.subjects.includes(subj) }"
+                :disabled="form.subjects.includes(subj) || isSubjectLimitReached"
+                @click="addSingleSubject(subj)"
+              >
+                <AppIcon :name="form.subjects.includes(subj) ? 'check' : 'plus'" :size="11" />
+                <span>{{ subj }}</span>
+              </button>
+            </div>
+          </div>
         </div>
 
         <div class="field">
@@ -347,6 +503,127 @@ async function handleDelete() {
 .lm-textarea {
   resize: vertical;
   min-height: 76px;
+}
+
+.lm-field-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.lm-subject-counter {
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  color: var(--color-text-placeholder);
+}
+
+.lm-subject-counter.is-full {
+  color: var(--color-primary);
+  font-weight: 600;
+}
+
+.lm-subject-chips {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.lm-subject-chip {
+  padding-right: 4px;
+}
+
+.lm-chip-remove {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  border: none;
+  border-radius: var(--radius-full);
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  opacity: 0.75;
+  transition: background 0.12s, opacity 0.12s;
+}
+
+.lm-chip-remove:hover {
+  background: var(--color-primary-ring);
+  opacity: 1;
+}
+
+.lm-subject-input-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.lm-subject-add-btn {
+  flex-shrink: 0;
+  height: 36px;
+}
+
+.lm-suggestions {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  border: 1px dashed var(--color-border-default);
+  border-radius: var(--radius-md);
+  background: var(--color-bg-page);
+}
+
+.lm-suggestions-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.lm-import-btn {
+  padding: 2px 8px;
+  font-size: 12px;
+  color: var(--color-primary);
+}
+
+.lm-suggest-list {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.lm-suggest-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border: 1px solid var(--color-border-default);
+  border-radius: var(--radius-full);
+  background: var(--color-bg-card);
+  color: var(--color-text-secondary);
+  font-size: 12px;
+  cursor: pointer;
+  transition: border-color 0.12s, color 0.12s, background 0.12s;
+}
+
+.lm-suggest-chip:hover:not(:disabled) {
+  border-color: var(--color-primary-light);
+  color: var(--color-primary);
+}
+
+.lm-suggest-chip.selected {
+  border-color: transparent;
+  background: var(--color-primary-soft);
+  color: var(--color-primary);
+}
+
+.lm-suggest-chip:disabled {
+  opacity: 0.65;
+  cursor: default;
 }
 
 .lm-section {

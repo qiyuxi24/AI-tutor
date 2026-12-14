@@ -217,6 +217,7 @@ const GROUP_MESSAGES = [
       library_id: 'lib_pub_1',
       name: '数据结构精讲',
       subject: '数据结构',
+      subjects: ['数据结构', '算法', '图论', '动态规划'],
       description: '完整树与图讲义',
       visibility: 'public',
       owner_username: 'teacher_li',
@@ -900,5 +901,54 @@ describe('ActivityBar 消息角标与 LibraryCollabModal 协作群入口', () =>
     contactsTab.click()
     await flush()
     expect(mounted.host.querySelector('.im-cs-quick')).toBeNull()
+  })
+
+  it('IM 知识库卡片（ImChatPane）与分享选择弹窗（ImShareCardModal）展示多学科标签（最多 3 个 + +N）', async () => {
+    mounted = mountComponent(ImView)
+    const libStore = useLibraryStore()
+    libStore.loaded = true
+    libStore.libraries = [
+      {
+        id: 'lib_pub_multi',
+        name: '计算机考研全科',
+        subject: '数据结构',
+        subjects: ['数据结构', '操作系统', '计算机网络', '组成原理', '算法'],
+        visibility: 'public',
+        my_role: 'owner',
+      },
+    ]
+    await flush()
+
+    const convBtn = [...mounted.host.querySelectorAll('.im-conv-item')].find((b) =>
+      b.textContent.includes('算法冲刺群'),
+    )
+    convBtn.click()
+    await flush()
+
+    // 1. ImChatPane 的 library_card 显示前 3 个学科 + +1
+    const libCard = mounted.host.querySelector('.im-share-card')
+    const cardTags = [...libCard.querySelectorAll('.im-scard-subjects .tag-primary')].map((el) =>
+      el.textContent.trim(),
+    )
+    expect(cardTags).toEqual(['数据结构', '算法', '图论'])
+    expect(libCard.textContent).toContain('+1')
+
+    // 2. ImShareCardModal 的知识库列表显示前 3 个学科 + +2
+    const shareBtn = [...mounted.host.querySelectorAll('button')].find((b) =>
+      b.textContent.includes('分享卡片'),
+    )
+    shareBtn.click()
+    await flush()
+
+    const shareDialog = mounted.host.querySelector('.im-sc-dialog')
+    const multiRow = [...shareDialog.querySelectorAll('.im-sc-row')].find((b) =>
+      b.textContent.includes('计算机考研全科'),
+    )
+    expect(multiRow).toBeTruthy()
+    const rowTags = [...multiRow.querySelectorAll('.im-sc-subjects .tag-primary')].map((el) =>
+      el.textContent.trim(),
+    )
+    expect(rowTags).toEqual(['数据结构', '操作系统', '计算机网络'])
+    expect(multiRow.textContent).toContain('+2')
   })
 })

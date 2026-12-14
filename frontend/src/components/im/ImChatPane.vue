@@ -13,6 +13,7 @@ import { extractPrivacyBlockedUsers } from '../../api/im.js'
 import { useImStore } from '../../stores/imStore.js'
 import { formatError } from '../../utils/errorCodes.js'
 import { confirmAction, notifyError, notifySuccess } from '../../utils/feedback.js'
+import { splitDisplaySubjects } from '../../utils/librarySubjects.js'
 import { useModalDialog } from '../../utils/useModalDialog.js'
 import AppIcon from '../AppIcon.vue'
 
@@ -155,6 +156,10 @@ function previewForReply(msg) {
 
 function attachmentIdOf(msg) {
   return msg?.attachment_id || msg?.payload?.attachment_id || ''
+}
+
+function libraryCardSubjects(payload) {
+  return splitDisplaySubjects(payload, 3)
 }
 
 function loadImageAttachment(attId) {
@@ -663,9 +668,6 @@ defineExpose({ sendSharedCard })
                       <div class="im-scard-top">
                         <AppIcon name="bookOpen" :size="16" />
                         <span class="im-scard-type">知识库</span>
-                        <span v-if="msg.payload?.subject" class="tag tag-primary tag-sm">
-                          {{ msg.payload.subject }}
-                        </span>
                         <span
                           class="tag tag-sm"
                           :class="msg.payload?.visibility === 'public' ? 'tag-success' : 'tag-warning'"
@@ -674,6 +676,22 @@ defineExpose({ sendSharedCard })
                         </span>
                       </div>
                       <div class="im-scard-title">{{ msg.payload?.name || '未命名知识库' }}</div>
+                      <div v-if="libraryCardSubjects(msg.payload).all.length" class="im-scard-subjects">
+                        <span
+                          v-for="subj in libraryCardSubjects(msg.payload).visible"
+                          :key="subj"
+                          class="tag tag-primary tag-sm"
+                        >
+                          {{ subj }}
+                        </span>
+                        <span
+                          v-if="libraryCardSubjects(msg.payload).overflowCount > 0"
+                          class="tag tag-plain tag-sm"
+                          :title="libraryCardSubjects(msg.payload).overflowTitle"
+                        >
+                          +{{ libraryCardSubjects(msg.payload).overflowCount }}
+                        </span>
+                      </div>
                       <p v-if="msg.payload?.description" class="im-scard-desc">{{ msg.payload.description }}</p>
                       <div class="im-scard-meta">
                         <span>@{{ msg.payload?.owner_username || '未知' }}</span>
@@ -1309,6 +1327,13 @@ defineExpose({ sendSharedCard })
   font-size: 14px;
   font-weight: 600;
   color: var(--color-text-primary);
+}
+
+.im-scard-subjects {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
 }
 
 .im-scard-desc {
