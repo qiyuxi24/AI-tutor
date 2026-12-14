@@ -273,10 +273,15 @@ class _MessagesMixin:
                 ) from exc
             if summary is None:
                 raise ImError(ErrorCode.IM_CARD_ACCESS_DENIED, "目标知识库不存在", status_code=404)
+            primary_subj = str(summary.get("subject") or "").strip()
             return {
                 "library_id": str(ctx.library_id),
                 "name": str(summary.get("name") or ""),
-                "subject": str(summary.get("subject") or ""),
+                "subject": primary_subj,
+                "subjects": list(
+                    summary.get("subjects")
+                    or ([primary_subj] if primary_subj else [])
+                ),
                 "description": str(summary.get("description") or "")[:MAX_CARD_TEXT_LEN],
                 "visibility": normalized_vis,
                 "owner_username": str(summary.get("owner_username") or "") or DELETED_USER_NAME,

@@ -50,6 +50,7 @@ from app.core.library_migration import ensure_user_libraries
 from app.core.library_store import (
     DeleteLastLibraryError,
     library_store,
+    normalize_library_subjects,
 )
 from app.core.rate_limiter import (
     fork_rate_limiter,
@@ -63,29 +64,40 @@ router = APIRouter(prefix="/libraries", tags=["libraries"])
 class CreateLibraryRequest(BaseModel):
     name: str = Field(..., min_length=1, max_length=100, description="知识库名称")
     subject: str = Field(default="", max_length=100, description="学科分类标签")
+    subjects: Optional[list[str]] = Field(
+        default=None, max_length=50, description="多学科分类标签列表（最多 5 个）"
+    )
     description: str = Field(default="", max_length=1000, description="库简介")
 
 
 class UpdateLibraryRequest(BaseModel):
     name: Optional[str] = Field(default=None, min_length=1, max_length=100)
     subject: Optional[str] = Field(default=None, max_length=100)
+    subjects: Optional[list[str]] = Field(default=None, max_length=50)
     description: Optional[str] = Field(default=None, max_length=1000)
 
     @model_validator(mode="after")
     def _require_at_least_one_field(self):
-        if self.name is None and self.subject is None and self.description is None:
-            raise ValueError("至少提供一个可更新字段（name / subject / description）")
+        if (
+            self.name is None
+            and self.subject is None
+            and self.subjects is None
+            and self.description is None
+        ):
+            raise ValueError("至少提供一个可更新字段（name / subject / subjects / description）")
         return self
 
 
 class PublishLibraryRequest(BaseModel):
     description: Optional[str] = Field(default=None, max_length=1000)
     subject: Optional[str] = Field(default=None, max_length=100)
+    subjects: Optional[list[str]] = Field(default=None, max_length=50)
 
 
 class ForkLibraryRequest(BaseModel):
     name: Optional[str] = Field(default=None, max_length=100)
     description: Optional[str] = Field(default=None, max_length=1000)
+    subjects: Optional[list[str]] = Field(default=None, max_length=50)
 
 
 class AddMemberRequest(BaseModel):
@@ -134,6 +146,7 @@ def create_library(
             user_id=user_id,
             name=req.name,
             subject=req.subject,
+            subjects=req.subjects,
             description=req.description,
         )
     except ValueError as e:
@@ -202,6 +215,7 @@ def update_library(
             library_id,
             name=req.name,
             subject=req.subject,
+            subjects=req.subjects,
             description=req.description,
             actor_id=user_id,
         )
@@ -255,12 +269,17 @@ def publish_library(
         required=True,
         store=library_store,
     )
-    updated = library_store.publish_library(
-        library_id,
-        user_id,
-        description=req.description if req else None,
-        subject=req.subject if req else None,
-    )
+    try:
+        updated = library_store.publish_library(
+            library_id,
+            user_id,
+            description=req.description if req else None,
+            subject=req.subject if req else None,
+            subjects=req.subjects if req else None,
+        )
+    except ValueError as e:
+        detail = log_error(ErrorCode.LIB_INVALID_OPERATION, detail=str(e))
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=detail) from e
     if updated is None:
         msg = log_error(ErrorCode.LIB_NOT_FOUND, context={"library_id": library_id})
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=msg)
@@ -305,6 +324,16 @@ async def fork_library_endpoint(
         store=library_store,
     )
 
+    validated_subjects: Optional[list[str]] = None
+    if req is not None and req.subjects is not None:
+        try:
+            validated_subjects = normalize_library_subjects(subjects=req.subjects)
+        except ValueError as e:
+            detail = log_error(ErrorCode.LIB_INVALID_OPERATION, detail=str(e))
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST, detail=detail
+            ) from e
+
     rate_key = f"u:{user_id}"
     if not fork_rate_limiter.is_allowed(rate_key):
         retry_after = max(1, fork_rate_limiter.get_retry_after(rate_key))
@@ -322,6 +351,7 @@ async def fork_library_endpoint(
             dst_uid=user_id,
             name=req.name if req else None,
             description=req.description if req else None,
+            subjects=validated_subjects,
             idempotency_key=idempotency_key,
             store=library_store,
             _meta_out=idempotent_meta,

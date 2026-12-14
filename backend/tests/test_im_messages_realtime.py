@@ -699,6 +699,7 @@ def test_send_five_message_types_idempotency_and_attachment_binding(im_msg_env):
         "library_id": pub_lib["id"],
         "name": "数据结构公开课",
         "subject": "计算机",
+        "subjects": ["计算机"],
         "description": "D" * 200,
         "visibility": "public",
         "owner_username": "alice",
