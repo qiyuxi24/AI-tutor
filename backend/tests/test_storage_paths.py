@@ -74,6 +74,9 @@ def test_single_root_layout_when_no_legacy(monkeypatch, tmp_path):
     assert storage.knowledge_db() == data_root / "knowledge" / "knowledge.db"
     assert storage.nodes_dir(7) == data_root / "knowledge" / "nodes" / "7"
     assert storage.conversations_dir() == data_root / "conversations"
+    assert storage.im_dir() == data_root / "im"
+    assert storage.im_db() == data_root / "im" / "im.db"
+    assert storage.im_files_dir() == data_root / "im" / "files"
 
 
 def test_legacy_fallback_only_when_legacy_exists_and_new_missing(monkeypatch, tmp_path):
@@ -141,6 +144,15 @@ def test_admin_resolves_same_paths_as_storage(monkeypatch):
     assert Path(s.records_dir) == storage.DATA_ROOT
     assert Path(s.conversations_db) == storage.conversations_dir() / "conversations.db"
     assert Path(s.profiles_dir) == storage.profiles_dir()
+    assert Path(s.im_dir) == storage.im_dir()
+
+
+def test_admin_im_dir_env_override(monkeypatch, tmp_path):
+    """ADMIN_IM_DIR 环境变量必须能覆写运维后台默认 im_dir。"""
+    custom = tmp_path / "custom_im"
+    monkeypatch.setenv("ADMIN_IM_DIR", str(custom))
+    s = _load_admin_settings(monkeypatch)
+    assert Path(s.im_dir) == custom
 
 # ── 数据根 env 优先级（DSH 插件 / 便携运行时，2026-10-26）─────────────────
 

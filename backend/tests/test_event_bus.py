@@ -206,6 +206,112 @@ def test_event_type_constants():
     assert TEXT_DELTA == "text_delta"
     assert AGENT_START == "agent_start"
     assert AGENT_DONE == "agent_done"
+    assert event_bus.IM_MESSAGE_CREATED == "im_message_created"
+    assert event_bus.IM_MESSAGE_RECALLED == "im_message_recalled"
+    assert event_bus.IM_CONVERSATION_UPDATED == "im_conversation_updated"
+    assert event_bus.IM_FRIEND_EVENT == "im_friend_event"
+
+
+def test_user_queue_bounded_drops_oldest_on_overflow():
+    """慢消费者队列满（maxsize=256）时丢弃最旧帧保留最新帧，绝不 OOM 或抛 QueueFull。"""
+    _reset_state()
+    drained = []
+
+    async def _run():
+        q = get_user_queue(77)
+        assert q.maxsize == 256
+        for i in range(260):
+            notify(77, event_bus.IM_MESSAGE_CREATED, {"seq": i}, persist=False)
+        await asyncio.sleep(0.05)
+        while not q.empty():
+            drained.append(q.get_nowait())
+
+    asyncio.run(_run())
+    assert len(drained) == 256
+    assert drained[0]["seq"] == 4
+    assert drained[-1]["seq"] == 259
+    _reset_state()
+
+
+def test_user_subscriber_cap_evicts_oldest_queue():
+    """单用户活跃队列上限为 8，超出时淘汰最早注册的队列。"""
+    _reset_state()
+    queues = [get_user_queue(88) for _ in range(10)]
+    assert len(event_bus._user_queues[88]) == 8
+    assert queues[0] not in event_bus._user_queues[88]
+    assert queues[1] not in event_bus._user_queues[88]
+    for q in queues[2:]:
+        assert q in event_bus._user_queues[88]
+    _reset_state()
+
+
+def test_subscribe_cap_evicts_oldest_stream_and_frees_active_subs():
+    """单用户超过 8 条 SSE 订阅时，最早的订阅流被淘汰退出并释放 _active_subs。"""
+    _reset_state()
+
+    async def _run():
+        gens = [subscribe(user_id=91, heartbeat_seconds=5.0) for _ in range(9)]
+        tasks = []
+        for g in gens[:8]:
+            tasks.append(asyncio.ensure_future(_collect_all(g, [], max_events=5)))
+        await asyncio.sleep(0.05)
+        assert event_bus._active_subs.get(91) == 8
+
+        # 第 9 条订阅进来 → 淘汰第 1 条
+        t9 = asyncio.ensure_future(_collect_all(gens[8], [], max_events=5))
+        tasks.append(t9)
+        await asyncio.wait_for(tasks[0], timeout=1.0)
+        assert event_bus._active_subs.get(91) == 8
+        assert len(event_bus._user_queues[91]) == 8
+
+        for t in tasks[1:]:
+            t.cancel()
+        await asyncio.gather(*tasks[1:], return_exceptions=True)
+
+    asyncio.run(_run())
+    assert 91 not in event_bus._active_subs
+    assert 91 not in event_bus._user_queues
+    _reset_state()
+
+
+def test_subscribe_eviction_drains_full_256_queue_so_slow_reader_exits_immediately():
+    """慢消费者队列已积满 256 帧时被第 9 条订阅淘汰，应清空积压帧立即退出而非先吐 256 条旧帧。"""
+    _reset_state()
+
+    async def _run():
+        gens = [subscribe(user_id=92, heartbeat_seconds=5.0) for _ in range(9)]
+        # 先启动第 1 条订阅但不继续消费（模拟卡住的慢连接），再启动 2..8
+        first_ready = asyncio.ensure_future(gens[0].__anext__())
+        await asyncio.sleep(0.02)
+        # 推 1 条让第 1 条产出后暂停在消费者侧，再灌满 256 条让队列满载
+        notify(92, event_bus.IM_MESSAGE_CREATED, {"seq": 0}, persist=False)
+        first_frame = await asyncio.wait_for(first_ready, timeout=1.0)
+        assert '"seq": 0' in first_frame
+
+        for i in range(1, 257):
+            notify(92, event_bus.IM_MESSAGE_CREATED, {"seq": i}, persist=False)
+        await asyncio.sleep(0.02)
+
+        # 建立第 2..8 条连接，再建立第 9 条触发淘汰第 1 条
+        other_tasks = [
+            asyncio.ensure_future(_collect_all(g, [], max_events=5)) for g in gens[1:]
+        ]
+        await asyncio.sleep(0.05)
+
+        # 慢消费者再次读取时应直接 StopAsyncIteration，绝不读出积压的 256 条旧帧
+        remaining_frames = []
+        async for frame in gens[0]:
+            remaining_frames.append(frame)
+
+        for t in other_tasks:
+            t.cancel()
+        await asyncio.gather(*other_tasks, return_exceptions=True)
+        return remaining_frames
+
+    remaining = asyncio.run(_run())
+    assert remaining == [], f"被淘汰的慢连接不应继续收到积压帧，实际收到 {len(remaining)} 条"
+    assert 92 not in event_bus._active_subs
+    _reset_state()
 
 
 # ── 新增：公开接口 + 线程安全 + 消费者排空模式 ──
@@ -575,6 +681,9 @@ def _reset_state():
     """重置 event_bus 全局状态（避免跨 test 的 event loop 绑定冲突）。"""
     event_bus._global_queue = None
     event_bus._user_queues.clear()
+    event_bus._user_queue_order.clear()
+    event_bus._subscriber_queues.clear()
+    event_bus._active_subs.clear()
     event_bus._user_queue_last_access.clear()
     event_bus._loop = None
 

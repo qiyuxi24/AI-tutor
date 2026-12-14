@@ -15,6 +15,10 @@
   - kb_updated    — 知识库变更完成 {node_id, filename}（后台异步）
   - import_progress — 视频课程导入进度 {task_id, stage, index?, total?}（**瞬态**，不落库）
   - node_lock_changed — 协作者节点编辑锁变更 {library_id, node_id, locked, ...}（**瞬态**，不落库）
+  - im_message_created — IM 新消息推送（**瞬态**，persist=False）
+  - im_message_recalled — IM 消息撤回推送（**瞬态**，persist=False）
+  - im_conversation_updated — IM 会话变更/已读同步推送（**瞬态**，persist=False）
+  - im_friend_event — IM 好友申请与好友变更推送（**瞬态**，persist=False）
   - error         — 后端错误 {code, message, module, detail}
 
 路由模式（A2-1b 起：隐式语义拆成两个**显式**函数）：
@@ -34,6 +38,7 @@
 import asyncio
 import json
 import logging
+import threading
 import time
 from typing import AsyncGenerator, Optional
 
@@ -54,6 +59,10 @@ QUIZ_READY = "quiz_ready"   # 对话内出题完成（后台异步，约 40s 后
 KB_UPDATED = "kb_updated"   # 知识库变更完成（后台异步：视频课程导入等分钟级任务）
 IMPORT_PROGRESS = "import_progress"  # 视频课程导入进度（瞬态：值只对"正在看的人"有意义）
 NODE_LOCK_CHANGED = "node_lock_changed"  # 协作者节点编辑锁变更（瞬态，persist=False）
+IM_MESSAGE_CREATED = "im_message_created"            # IM 新消息（瞬态，persist=False）
+IM_MESSAGE_RECALLED = "im_message_recalled"          # IM 消息撤回（瞬态，persist=False）
+IM_CONVERSATION_UPDATED = "im_conversation_updated"  # IM 会话状态变更/已读同步（瞬态，persist=False）
+IM_FRIEND_EVENT = "im_friend_event"                  # IM 好友申请/成友/删友（瞬态，persist=False）
 ERROR = "error"
 
 # 向后兼容：旧 "token" 事件 → text_delta
@@ -68,6 +77,21 @@ _global_queue: "Optional[asyncio.Queue]" = None
 # **每端一条**：同一账户可在多端登录，各端建立各自的 SSE 长连接；通知必须
 # 各投一份（fan-out），否则事件被先醒的一端抢走、另一端永远收不到。
 _user_queues: dict[int, set["asyncio.Queue"]] = {}
+
+# 与 _user_queues 配对的注册顺序（用于超出每用户订阅上限时淘汰最旧队列，同时保持 _user_queues[uid] 为 set）
+_user_queue_order: dict[int, list["asyncio.Queue"]] = {}
+
+# 标记由 subscribe() 创建的长连接队列，淘汰时注入哨兵使其优雅断开并释放 _active_subs
+_subscriber_queues: set["asyncio.Queue"] = set()
+_EVICTED_SENTINEL = object()
+
+# 队列与订阅者有界保护（im-core 加固：防止慢消费者 OOM 或连接泄露）
+USER_QUEUE_MAXSIZE = 256
+MAX_SUBSCRIBERS_PER_USER = 8
+
+# 跨线程状态锁：同步线程池路由调 notify()/broadcast() 时与主 loop 并发增删订阅队列，
+# 持锁仅做内存集合读写与快照，绝不在锁内调用 call_soon_threadsafe。
+_state_lock = threading.Lock()
 
 # 事件循环引用（保证同步上下文也能安全 enqueue）
 _loop: asyncio.AbstractEventLoop | None = None
@@ -86,31 +110,108 @@ _active_subs: dict[int, int] = {}
 SSE_HEARTBEAT_SECONDS = 15.0
 
 
+def _put_drop_oldest(q: "asyncio.Queue", item: object) -> None:
+    """向有界队列写入事件；若满则丢弃最旧帧再入队，避免慢消费者 OOM 或抛 QueueFull。"""
+    while q.full():
+        try:
+            q.get_nowait()
+        except asyncio.QueueEmpty:
+            break
+    try:
+        q.put_nowait(item)
+    except asyncio.QueueFull:
+        pass
+
+
+def _evict_in_loop(q: "asyncio.Queue") -> None:
+    """清空被淘汰队列中的全部积压帧并写入哨兵，使慢消费者立即退出而非耗尽 256 帧旧数据。"""
+    while True:
+        try:
+            q.get_nowait()
+        except asyncio.QueueEmpty:
+            break
+    try:
+        q.put_nowait(_EVICTED_SENTINEL)
+    except asyncio.QueueFull:
+        pass
+
+
+def _evict_queue(q: "asyncio.Queue") -> None:
+    """通知被淘汰的 subscribe() 长连接立即退出。"""
+    loop = _ensure_loop()
+    if loop is not None:
+        loop.call_soon_threadsafe(_evict_in_loop, q)
+    else:
+        _evict_in_loop(q)
+
+
 def _get_global_queue() -> asyncio.Queue:
-    """获取或创建全局事件队列（惰性初始化）。"""
+    """获取或创建全局事件队列（惰性初始化，有界防 OOM）。"""
     global _global_queue
     if _global_queue is None:
-        _global_queue = asyncio.Queue()
+        _global_queue = asyncio.Queue(maxsize=USER_QUEUE_MAXSIZE)
     return _global_queue
 
 
-def _new_user_queue(user_id: int) -> asyncio.Queue:
-    """为一个**订阅者**创建独立队列并登记（fan-out：每端一份）。"""
-    q: asyncio.Queue = asyncio.Queue()
-    _user_queues.setdefault(user_id, set()).add(q)
-    _user_queue_last_access[user_id] = time.monotonic()
-    _cleanup_stale_queues()
+def _new_user_queue(user_id: int, *, is_subscriber: bool = False) -> asyncio.Queue:
+    """为一个**订阅者**创建有界独立队列并登记（fan-out：每端一份；超出上限淘汰最旧队列）。"""
+    evicted_subscribers: list[asyncio.Queue] = []
+    with _state_lock:
+        qs = _user_queues.setdefault(user_id, set())
+        order = _user_queue_order.setdefault(user_id, [])
+        # 与 _user_queues 同步（兼容测试直接 `_user_queues.clear()`）
+        order[:] = [existing for existing in order if existing in qs]
+        while len(qs) >= MAX_SUBSCRIBERS_PER_USER:
+            if order:
+                oldest = order.pop(0)
+                qs.discard(oldest)
+            else:
+                oldest = qs.pop()
+            if oldest in _subscriber_queues:
+                evicted_subscribers.append(oldest)
+
+        q: asyncio.Queue = asyncio.Queue(maxsize=USER_QUEUE_MAXSIZE)
+        qs.add(q)
+        order.append(q)
+        if is_subscriber:
+            _subscriber_queues.add(q)
+        _user_queue_last_access[user_id] = time.monotonic()
+        _cleanup_stale_queues_locked()
+
+    for evicted in evicted_subscribers:
+        _evict_queue(evicted)
     return q
 
 
 def _drop_user_queue(user_id: int, q: "asyncio.Queue") -> None:
     """订阅者断开：只摘掉自己的队列；该用户已无队列时删除条目。"""
-    qs = _user_queues.get(user_id)
-    if qs is not None:
-        qs.discard(q)
-        if not qs:
-            _user_queues.pop(user_id, None)
-    _user_queue_last_access[user_id] = time.monotonic()
+    with _state_lock:
+        qs = _user_queues.get(user_id)
+        if qs is not None:
+            qs.discard(q)
+            if not qs:
+                _user_queues.pop(user_id, None)
+        order = _user_queue_order.get(user_id)
+        if order is not None:
+            try:
+                order.remove(q)
+            except ValueError:
+                pass
+            if not order or user_id not in _user_queues:
+                _user_queue_order.pop(user_id, None)
+        _subscriber_queues.discard(q)
+        _user_queue_last_access[user_id] = time.monotonic()
+
+
+def _cleanup_stale_queues_locked():
+    """调用方需已持有 `_state_lock`。"""
+    now = time.monotonic()
+    stale = [uid for uid, t in _user_queue_last_access.items()
+             if now - t > _USER_QUEUE_TTL and not _active_subs.get(uid)]
+    for uid in stale:
+        _user_queues.pop(uid, None)
+        _user_queue_order.pop(uid, None)
+        _user_queue_last_access.pop(uid, None)
 
 
 def _cleanup_stale_queues():
@@ -122,12 +223,8 @@ def _cleanup_stale_queues():
     而订阅者仍在 await 那个已被移除的队列对象 —— 从此再也收不到 per-user 事件
     （notify 查不到队列就无处可投：留库待补拉，见 core/notices.py）。
     """
-    now = time.monotonic()
-    stale = [uid for uid, t in _user_queue_last_access.items()
-             if now - t > _USER_QUEUE_TTL and not _active_subs.get(uid)]
-    for uid in stale:
-        _user_queues.pop(uid, None)
-        _user_queue_last_access.pop(uid, None)
+    with _state_lock:
+        _cleanup_stale_queues_locked()
 
 
 def _ensure_loop() -> "asyncio.AbstractEventLoop | None":
@@ -189,10 +286,11 @@ def broadcast(event_type: str, data: dict | None = None) -> None:
     if loop is None:
         logger.debug(f"broadcast({event_type}): 无可用事件循环，事件已丢弃")
         return
-    loop.call_soon_threadsafe(_get_global_queue().put_nowait, event)
-    for qs in list(_user_queues.values()):
-        for q in list(qs):
-            loop.call_soon_threadsafe(q.put_nowait, event)
+    loop.call_soon_threadsafe(_put_drop_oldest, _get_global_queue(), event)
+    with _state_lock:
+        targets = [q for qs in _user_queues.values() for q in qs]
+    for q in targets:
+        loop.call_soon_threadsafe(_put_drop_oldest, q, event)
 
 
 def notify(user_id: int, event_type: str, data: dict | None = None, *,
@@ -236,8 +334,9 @@ def notify(user_id: int, event_type: str, data: dict | None = None, *,
     event = _build_event(event_type, data)
     notice_id = notices.record(user_id, event_type, data, db_dir=db_dir) if persist else None
 
-    qs = _user_queues.get(user_id)
-    if not qs:
+    with _state_lock:
+        targets = list(_user_queues.get(user_id) or ())
+    if not targets:
         # 没有订阅者 = 无处可投：留库待补拉（这正是本节存在的理由）
         logger.debug(f"notify({event_type}): user {user_id} 未订阅 → 留待补拉（id={notice_id}）")
         return
@@ -246,8 +345,8 @@ def notify(user_id: int, event_type: str, data: dict | None = None, *,
         logger.debug(f"notify({event_type}): 无可用事件循环 → 留待补拉（id={notice_id}）")
         return
 
-    for q in list(qs):
-        loop.call_soon_threadsafe(q.put_nowait, event)
+    for q in targets:
+        loop.call_soon_threadsafe(_put_drop_oldest, q, event)
     notices.mark_delivered(notice_id, db_dir=db_dir)
 
 
@@ -281,31 +380,41 @@ async def subscribe(
     interval = SSE_HEARTBEAT_SECONDS if heartbeat_seconds is None else heartbeat_seconds
 
     async def _next_frame(q: "asyncio.Queue") -> Optional[str]:
-        """等一条事件；超时则返回保活帧，队列本身不受影响。"""
+        """等一条事件；超时则返回保活帧；收到淘汰哨兵返回 None 结束流。"""
         try:
             event_data = await asyncio.wait_for(q.get(), timeout=interval)
         except asyncio.TimeoutError:
             # 注释帧：EventSource 静默忽略
             return ": keepalive\n\n"
+        if event_data is _EVICTED_SENTINEL:
+            return None
         return f"data: {json.dumps(event_data, ensure_ascii=False)}\n\n"
 
     if user_id is not None:
         # 用户专属模式：**本订阅者一条独立队列**（多端各收一份，互不抢事件）
-        q = _new_user_queue(user_id)
-        _active_subs[user_id] = _active_subs.get(user_id, 0) + 1
+        q = _new_user_queue(user_id, is_subscriber=True)
+        with _state_lock:
+            _active_subs[user_id] = _active_subs.get(user_id, 0) + 1
         try:
             while True:
-                yield await _next_frame(q)
+                frame = await _next_frame(q)
+                if frame is None:
+                    break
+                yield frame
         finally:
             # 断开时摘掉自己的队列并释放计数（该用户仍有别的订阅者则保留条目）
             _drop_user_queue(user_id, q)
-            left = _active_subs.get(user_id, 1) - 1
-            if left > 0:
-                _active_subs[user_id] = left
-            else:
-                _active_subs.pop(user_id, None)
+            with _state_lock:
+                left = _active_subs.get(user_id, 1) - 1
+                if left > 0:
+                    _active_subs[user_id] = left
+                else:
+                    _active_subs.pop(user_id, None)
     else:
         # 全局模式（兼容旧端点）
         q = _get_global_queue()
         while True:
-            yield await _next_frame(q)
+            frame = await _next_frame(q)
+            if frame is None:
+                break
+            yield frame

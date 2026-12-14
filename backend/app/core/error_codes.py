@@ -18,6 +18,7 @@
   E-QUIZ-xxx  : 出题模块（生成失败、格式异常、判分失败等）
   E-COLL-xxx  : 资源采集模块（任务不存在、执行失败等）
   E-LIB-xxx   : 知识库实体与权限模块（库不存在、越权、学习需 Fork 等）
+  E-IM-xxx    : 即时通讯模块（会话、好友、陌生人隐私、消息、撤回、附件、卡片、限流等）
   E-SYS-xxx   : 通用/系统级（文件 I/O、未知异常等）
 """
 
@@ -134,6 +135,20 @@ class ErrorCode:
     LIB_VERSION_CONFLICT    = ("E-LIB-009", "知识点已被他人更新，请刷新获取最新版本后再保存")
     LIB_INVITE_INVALID      = ("E-LIB-010", "邀请码无效、已过期或使用次数已满")
     LIB_MEMBER_NOT_FOUND    = ("E-LIB-011", "协作成员不存在")
+
+    # ── 即时通讯模块 (E-IM) ──
+    IM_CONVERSATION_NOT_FOUND = ("E-IM-001", "会话不存在")
+    IM_ACCESS_DENIED          = ("E-IM-002", "无权访问或操作该会话")
+    IM_STRANGER_DM_BLOCKED    = ("E-IM-003", "对方已关闭陌生人私聊，请先添加好友")
+    IM_STRANGER_GROUP_BLOCKED = ("E-IM-004", "对方已关闭陌生人拉群，请先添加好友")
+    IM_FRIEND_REQUEST_INVALID = ("E-IM-005", "好友申请不存在或已处理")
+    IM_INVALID_OPERATION      = ("E-IM-006", "无效的即时通讯操作")
+    IM_MESSAGE_NOT_FOUND      = ("E-IM-007", "消息不存在")
+    IM_RECALL_EXPIRED         = ("E-IM-008", "消息已超过撤回时限")
+    IM_ATTACHMENT_INVALID     = ("E-IM-009", "附件无效或不符合要求")
+    IM_ATTACHMENT_NOT_FOUND   = ("E-IM-010", "附件不存在")
+    IM_CARD_ACCESS_DENIED     = ("E-IM-011", "无权分享该知识库或知识点")
+    IM_RATE_LIMITED           = ("E-IM-012", "操作过于频繁，请稍后再试")
 
     # ── 通用/系统层 (E-SYS) ──
     # 仅保留纯系统级错误（文件 I/O、未知异常等）

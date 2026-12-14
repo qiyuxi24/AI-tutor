@@ -147,6 +147,8 @@ backend/data/
 /data/keys/
 # B 站扫码登录落盘的 cookie（**凭证**：SESSDATA 等，删掉即退出登录）
 /data/bili/
+# 即时通讯独立存储域（im.db + 附件文件，运行时数据不入库）
+/data/im/
 
 # 下载缓存（采集/抓取类的哈希名 blob，3.6 MB；本地保留、不入库 —— 提交比赛材料时别把缓存带进仓库）
 data-gym-cache/

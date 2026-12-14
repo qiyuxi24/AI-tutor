@@ -98,3 +98,10 @@ chat_rate_limiter = RateLimiter(max_requests=20, window_seconds=60)
 fork_rate_limiter = RateLimiter(max_requests=5, window_seconds=60)
 invite_accept_rate_limiter = RateLimiter(max_requests=10, window_seconds=300)
 member_invite_rate_limiter = RateLimiter(max_requests=20, window_seconds=60)
+
+# IM 模块单进程滑动窗口限流器（im-core / im-messages-realtime）
+im_search_limiter = RateLimiter(max_requests=30, window_seconds=60)
+im_friend_req_limiter = RateLimiter(max_requests=10, window_seconds=300)
+im_group_create_limiter = RateLimiter(max_requests=5, window_seconds=300)
+im_message_limiter = RateLimiter(max_requests=30, window_seconds=60)
+im_attachment_limiter = RateLimiter(max_requests=10, window_seconds=60)

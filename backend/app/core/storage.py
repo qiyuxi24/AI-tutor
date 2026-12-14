@@ -130,6 +130,21 @@ def conversations_dir() -> Path:
     return DATA_ROOT / "conversations"
 
 
+def im_dir() -> Path:
+    """即时通讯域根（`im/im.db` + `im/files/`）"""
+    return DATA_ROOT / "im"
+
+
+def im_db() -> Path:
+    """即时通讯 SQLite 库（独立于 knowledge.db）"""
+    return im_dir() / "im.db"
+
+
+def im_files_dir() -> Path:
+    """即时通讯附件目录（`im/files/{conversation_id}/`）"""
+    return im_dir() / "files"
+
+
 # ── BACKEND_DATA_ROOT → DATA_ROOT 收敛（A1b 起移入单根）──
 # 注意：kb/rag/quiz/collector 的 manager 接的是**域根**，用户子目录（/{user_id}）
 # 由各 manager 自己拼（`self.data_dir / str(user_id)`），别在这里提前下钻。
