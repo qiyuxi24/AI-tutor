@@ -30,6 +30,7 @@ data class ApiError(
     val code: String,
     val message: String,
     val httpStatus: Int = 0,
+    val rawBody: String? = null,
 ) {
     companion object {
         /** 网络不通 / 超时 / DNS 失败 —— 客户端侧问题，不是后端返回的。 */

@@ -16,11 +16,13 @@ internal object ApiErrorParser {
 
     fun parse(httpStatus: Int, body: String?, retryAfterHeader: String? = null): ApiError {
         val raw = body?.trim().orEmpty()
+        val preservedRaw = raw.takeIf { it.isNotEmpty() }
         if (raw.isEmpty()) {
             return ApiError(
                 code = ApiError.LOCAL_HTTP,
                 message = fallbackMessage(httpStatus, retryAfterHeader),
                 httpStatus = httpStatus,
+                rawBody = null,
             )
         }
 
@@ -45,6 +47,7 @@ internal object ApiErrorParser {
                 code = ApiError.LOCAL_HTTP,
                 message = fallbackMessage(httpStatus, retryAfterHeader),
                 httpStatus = httpStatus,
+                rawBody = preservedRaw,
             )
         }
 
@@ -55,9 +58,9 @@ internal object ApiErrorParser {
             val code = match.groupValues[1]
             val msg = detail.removePrefix(match.value).trim()
                 .ifBlank { fallbackMessage(httpStatus, retryAfterHeader) }
-            ApiError(code = code, message = msg, httpStatus = httpStatus)
+            ApiError(code = code, message = msg, httpStatus = httpStatus, rawBody = preservedRaw)
         } else {
-            ApiError(code = ApiError.LOCAL_HTTP, message = detail, httpStatus = httpStatus)
+            ApiError(code = ApiError.LOCAL_HTTP, message = detail, httpStatus = httpStatus, rawBody = preservedRaw)
         }
     }
 

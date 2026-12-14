@@ -9,6 +9,8 @@ import com.example.myapplication.data.chat.ChatRepository
 import com.example.myapplication.data.chat.ConversationPrefs
 import com.example.myapplication.data.chat.ConversationRepository
 import com.example.myapplication.data.chat.SharedPreferencesConversationPrefs
+import com.example.myapplication.data.im.ImRealtimeClient
+import com.example.myapplication.data.im.ImRepository
 import com.example.myapplication.data.library.LibraryPrefs
 import com.example.myapplication.data.library.LibraryRepository
 import com.example.myapplication.data.library.SharedPreferencesLibraryPrefs
@@ -16,20 +18,15 @@ import com.example.myapplication.data.remote.ApiClient
 import com.example.myapplication.data.remote.AuthApi
 import com.example.myapplication.data.remote.ChatApi
 import com.example.myapplication.data.remote.ConversationApi
+import com.example.myapplication.data.remote.ImApi
 import com.example.myapplication.data.remote.LibraryApi
 
 /**
  * 手写依赖容器（不用 Hilt）。
  *
- * 为什么不上 Hilt：官方架构建议里 Hilt 是 "Recommended" 而非 "Strongly recommended"，
- * 且明确写了简单项目用手动注入即可。本项目依赖一共四个，引入注解处理器与
- * `Application` 子类反而增加编译时间与排查成本。
- *
  * **实例只在这里创建一次**（懒加载），由 `AiTutorApplication` 持有：
- * OkHttp 的连接池、token 存储、公钥缓存都必须进程内唯一，否则会出现
- * "两个 client 两套连接池"和"登录状态不同步"。
- *
- * 换成真 DI 时只改这个文件的构造方式，调用方（ViewModel）不用动。
+ * OkHttp 的连接池、token 存储、公钥缓存、IM 长连接都必须进程内唯一，
+ * 并在统一的 [handleUnauthorized] 回调中同步清理 IM、知识库与认证状态。
  */
 class AppContainer(context: Context) {
 
@@ -40,15 +37,21 @@ class AppContainer(context: Context) {
 
     val libraryPrefs: LibraryPrefs by lazy { SharedPreferencesLibraryPrefs(appContext) }
 
+    /**
+     * 共享 401/403 会话失效收口：同步停 IM SSE 并清代际与图缓存、清知识库内存态、回登录页。
+     */
+    private val handleUnauthorized: () -> Unit = {
+        imRepository.clear()
+        libraryRepository.clear()
+        authRepository.onUnauthorized()
+    }
+
     /** 网络唯一出口。baseUrl 来自 `build.gradle.kts` 的 BuildConfig。 */
     val apiClient: ApiClient by lazy {
         ApiClient(
             baseUrl = BuildConfig.API_BASE_URL,
             sessionStore = sessionStore,
-            onUnauthorized = {
-                libraryRepository.clear()
-                authRepository.onUnauthorized()
-            },
+            onUnauthorized = handleUnauthorized,
             activeLibraryIdProvider = { libraryRepository.currentLibraryId },
         )
     }
@@ -66,21 +69,14 @@ class AppContainer(context: Context) {
     }
 
     /**
-     * 对话接口。
-     *
-     * 直接共用 [apiClient] 持有的 `OkHttpClient`（同一连接池与超时口径），
-     * 请求本身走裸 OkHttp 流式读 —— SSE 不能用 ApiClient 的 `get/post`
-     * （那两个会把整个 body 读成 String，而事件流不会结束，必然卡死）。
+     * 对话接口：共用 [apiClient] 持有的 `OkHttpClient` 连接池。
      */
     val chatApi: ChatApi by lazy {
         ChatApi(
             baseUrl = BuildConfig.API_BASE_URL,
             sessionStore = sessionStore,
             client = apiClient.httpClient,
-            onUnauthorized = {
-                libraryRepository.clear()
-                authRepository.onUnauthorized()
-            },
+            onUnauthorized = handleUnauthorized,
             activeLibraryIdProvider = { libraryRepository.currentLibraryId },
         )
     }
@@ -95,5 +91,25 @@ class AppContainer(context: Context) {
 
     val conversationRepository: ConversationRepository by lazy {
         ConversationRepository(api = conversationApi, prefs = conversationPrefs)
+    }
+
+    // ── 即时通讯（IM）依赖 ────────────────────────────────────────
+
+    val imApi: ImApi by lazy { ImApi(apiClient) }
+
+    val imRealtimeClient: ImRealtimeClient by lazy {
+        ImRealtimeClient(
+            baseUrl = BuildConfig.API_BASE_URL,
+            sessionStore = sessionStore,
+            baseClient = apiClient.httpClient,
+            onUnauthorized = handleUnauthorized,
+        )
+    }
+
+    val imRepository: ImRepository by lazy {
+        ImRepository(
+            imApi = imApi,
+            realtimeClient = imRealtimeClient,
+        )
     }
 }
