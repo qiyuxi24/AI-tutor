@@ -82,6 +82,30 @@ def _isolate_conversations_db(tmp_path, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _isolate_im_store(tmp_path, monkeypatch):
+    """IM 存储（DATA_ROOT/im/im.db + files/）在测试里必须隔离，绝不污染真实 data/im/。
+
+    替换的是 `ImStore` 默认 im_dir 与模块单例 `im_store._im_dir`，不修改 `storage.im_dir()`
+    本身 —— 后者被 `test_storage_paths.py` 用来断言单根布局。
+    """
+    from app.core.im import store as im_store_mod
+
+    fresh_im_dir = tmp_path / "im"
+    real_init = im_store_mod.ImStore.__init__
+
+    def isolated_init(self, im_dir=None, knowledge_dir=None, library_store=None):
+        real_init(
+            self,
+            im_dir=im_dir if im_dir is not None else fresh_im_dir,
+            knowledge_dir=knowledge_dir,
+            library_store=library_store,
+        )
+
+    monkeypatch.setattr(im_store_mod.ImStore, "__init__", isolated_init)
+    monkeypatch.setattr(im_store_mod.im_store, "_im_dir", fresh_im_dir)
+
+
+@pytest.fixture(autouse=True)
 def _isolate_notices_db(monkeypatch):
     """待投递通知（A2-3）与用量同库同根：不隔离就会往开发库塞测试通知。
 
