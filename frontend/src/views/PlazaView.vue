@@ -1,96 +1,300 @@
+<script>
+export { clearPlazaCache } from '../utils/plazaCache.js'
+</script>
+
 <script setup>
 /**
  * PlazaView.vue — 知识库广场一级页面
  *
  * 复用全站 .page-scroll / .page-inner--wide / .page-head 骨架与 1px 描边卡片语言。
  * 支持：关键词搜索、学科筛选 Chip、热度/最新排序、分页、只读预览弹窗与一键 Fork 切库。
+ *
+ * 零闪烁策略（SWR + 延迟骨架）：
+ *   - 同用户重进广场直接命中模块级 SWR 缓存立绘，后台静默刷新；
+ *   - 冷加载并发拉取学科与列表，超过 160ms 才展示骨架屏，快响应零闪烁、零纵向 CLS；
+ *   - 切标签/搜索/排序/翻页永不卸载卡片网格、永不闪骨架，仅超 180ms 轻微降透明（.is-refreshing）。
  */
-import { onMounted, ref } from 'vue'
+import { onMounted, onUnmounted, ref } from 'vue'
 import {
   listPlazaLibraries,
   listPlazaSubjects,
   makeIdempotencyKey,
 } from '../api/libraries.js'
+import { useAuthStore } from '../stores/authStore.js'
 import { useLibraryStore } from '../stores/libraryStore.js'
 import { formatError } from '../utils/errorCodes.js'
 import { notifyError, notifySuccess } from '../utils/feedback.js'
+import { splitDisplaySubjects } from '../utils/librarySubjects.js'
+import {
+  clearPlazaCache,
+  getPlazaCacheUserKey,
+  makePlazaQueryKey,
+  readPlazaCache,
+  writePlazaListCache,
+  writePlazaSubjectsCache,
+} from '../utils/plazaCache.js'
 import PlazaDetailModal from '../components/PlazaDetailModal.vue'
 import AppIcon from '../components/AppIcon.vue'
 
+const COLD_SKELETON_DELAY_MS = 160
+const REFRESH_DIM_DELAY_MS = 180
+
 const emit = defineEmits(['open-library', 'join-invite'])
 
+const authStore = useAuthStore()
 const libraryStore = useLibraryStore()
 
-const items = ref([])
-const subjects = ref([])
-const loading = ref(false)
-const loadError = ref('')
 const queryText = ref('')
 const activeSubject = ref('')
 const sortBy = ref('popular') // 'popular' | 'recent'
 const page = ref(1)
 const pageSize = 12
-const pagination = ref({ page: 1, page_size: pageSize, total_items: 0, total_pages: 1 })
+
+function currentUserKey() {
+  return getPlazaCacheUserKey(authStore.user)
+}
+
+function currentQueryParams(targetPage = page.value) {
+  return {
+    q: queryText.value.trim(),
+    subject: activeSubject.value,
+    sort: sortBy.value,
+    page: targetPage,
+    page_size: pageSize,
+  }
+}
+
+const initialCache = readPlazaCache(currentUserKey(), makePlazaQueryKey(currentQueryParams(1)))
+
+const items = ref(initialCache.list ? initialCache.list.items : [])
+const subjects = ref(initialCache.subjects || [])
+const hasLoaded = ref(Boolean(initialCache.list))
+const loading = ref(false)
+const showSkeleton = ref(false)
+const isRefreshing = ref(false)
+const loadError = ref('')
+const pagination = ref(
+  initialCache.list?.pagination || { page: 1, page_size: pageSize, total_items: 0, total_pages: 1 },
+)
 
 const previewId = ref('')
 const previewVisible = ref(false)
 const forkingId = ref('')
 
-async function loadSubjects() {
-  try {
-    const { data } = await listPlazaSubjects()
-    subjects.value = Array.isArray(data?.subjects) ? data.subjects : []
-  } catch {
-    subjects.value = []
+let plazaSeq = 0
+let subjectsSeq = 0
+let isMounted = true
+let skeletonTimer = null
+let refreshTimer = null
+
+function clearPendingTimers() {
+  if (skeletonTimer != null) {
+    clearTimeout(skeletonTimer)
+    skeletonTimer = null
+  }
+  if (refreshTimer != null) {
+    clearTimeout(refreshTimer)
+    refreshTimer = null
   }
 }
 
-let plazaSeq = 0
+function cardSubjects(lib) {
+  return splitDisplaySubjects(lib, 3)
+}
 
-async function loadPlaza(targetPage = page.value) {
+async function loadInitial({ background = false } = {}) {
   const seq = ++plazaSeq
+  const sSeq = ++subjectsSeq
+  const params = currentQueryParams(1)
+  const qk = makePlazaQueryKey(params)
+  const userKey = currentUserKey()
+
+  clearPendingTimers()
   loading.value = true
-  loadError.value = ''
-  page.value = targetPage
+  if (!background) {
+    loadError.value = ''
+    skeletonTimer = setTimeout(() => {
+      if (isMounted && seq === plazaSeq && !hasLoaded.value) {
+        showSkeleton.value = true
+      }
+    }, COLD_SKELETON_DELAY_MS)
+  }
+
   try {
-    const { data } = await listPlazaLibraries({
-      q: queryText.value.trim(),
-      subject: activeSubject.value,
-      sort: sortBy.value,
+    const [subjRes, listRes] = await Promise.all([
+      listPlazaSubjects()
+        .then((res) => ({ ok: true, data: res?.data }))
+        .catch(() => ({ ok: false, data: null })),
+      listPlazaLibraries(params)
+        .then((res) => ({ ok: true, data: res?.data }))
+        .catch((err) => ({ ok: false, err })),
+    ])
+
+    // 学科列表按独立 subjectsSeq + isMounted 落位，不因中途点击筛选/排序取消列表请求而丢失 Chip
+    if (isMounted && sSeq === subjectsSeq && subjRes.ok) {
+      const nextSubjects = Array.isArray(subjRes.data?.subjects) ? subjRes.data.subjects : []
+      subjects.value = nextSubjects
+      writePlazaSubjectsCache(userKey, nextSubjects)
+    }
+
+    if (!isMounted || seq !== plazaSeq) return
+
+    if (listRes.ok) {
+      const nextItems = Array.isArray(listRes.data?.items) ? listRes.data.items : []
+      const nextPagination = listRes.data?.pagination || {
+        page: 1,
+        page_size: pageSize,
+        total_items: nextItems.length,
+        total_pages: 1,
+      }
+      items.value = nextItems
+      pagination.value = nextPagination
+      loadError.value = ''
+      hasLoaded.value = true
+      writePlazaListCache(userKey, qk, { items: nextItems, pagination: nextPagination })
+    } else if (!background) {
+      items.value = []
+      loadError.value = formatError(listRes.err, { action: '加载广场列表' })
+      hasLoaded.value = true
+    }
+  } finally {
+    if (isMounted && seq === plazaSeq) {
+      clearPendingTimers()
+      loading.value = false
+      showSkeleton.value = false
+      isRefreshing.value = false
+    }
+  }
+}
+
+async function loadPlaza(
+  targetPage = page.value,
+  { refreshSubjects = false, rollback = null } = {},
+) {
+  const prevPage = rollback?.page ?? page.value
+  const prevSubject = rollback?.subject ?? activeSubject.value
+  const prevSort = rollback?.sort ?? sortBy.value
+
+  const seq = ++plazaSeq
+  const sSeq = refreshSubjects ? ++subjectsSeq : subjectsSeq
+  page.value = targetPage
+  const params = currentQueryParams(targetPage)
+  const qk = makePlazaQueryKey(params)
+  const userKey = currentUserKey()
+
+  clearPendingTimers()
+
+  const cached = !refreshSubjects ? readPlazaCache(userKey, qk) : { list: null }
+  const servedFromCache = Boolean(cached.list)
+  if (servedFromCache) {
+    items.value = cached.list.items
+    pagination.value = cached.list.pagination
+    loadError.value = ''
+    hasLoaded.value = true
+    isRefreshing.value = false
+  } else if (!hasLoaded.value) {
+    loadError.value = ''
+    skeletonTimer = setTimeout(() => {
+      if (isMounted && seq === plazaSeq && !hasLoaded.value) {
+        showSkeleton.value = true
+      }
+    }, COLD_SKELETON_DELAY_MS)
+  } else {
+    isRefreshing.value = false
+    refreshTimer = setTimeout(() => {
+      if (isMounted && seq === plazaSeq) {
+        isRefreshing.value = true
+      }
+    }, REFRESH_DIM_DELAY_MS)
+  }
+
+  loading.value = true
+  try {
+    if (refreshSubjects) {
+      const [subjRes, listRes] = await Promise.all([
+        listPlazaSubjects()
+          .then((res) => ({ ok: true, data: res?.data }))
+          .catch(() => ({ ok: false, data: null })),
+        listPlazaLibraries(params)
+          .then((res) => ({ ok: true, data: res?.data }))
+          .catch((err) => ({ ok: false, err })),
+      ])
+      if (isMounted && sSeq === subjectsSeq && subjRes.ok) {
+        const nextSubjects = Array.isArray(subjRes.data?.subjects) ? subjRes.data.subjects : []
+        subjects.value = nextSubjects
+        writePlazaSubjectsCache(userKey, nextSubjects)
+      }
+      if (!isMounted || seq !== plazaSeq) return
+      if (!listRes.ok) throw listRes.err
+      const nextItems = Array.isArray(listRes.data?.items) ? listRes.data.items : []
+      const nextPagination = listRes.data?.pagination || {
+        page: targetPage,
+        page_size: pageSize,
+        total_items: nextItems.length,
+        total_pages: 1,
+      }
+      items.value = nextItems
+      pagination.value = nextPagination
+      loadError.value = ''
+      hasLoaded.value = true
+      writePlazaListCache(userKey, qk, { items: nextItems, pagination: nextPagination })
+      return
+    }
+
+    const { data } = await listPlazaLibraries(params)
+    if (!isMounted || seq !== plazaSeq) return
+    const nextItems = Array.isArray(data?.items) ? data.items : []
+    const nextPagination = data?.pagination || {
       page: targetPage,
       page_size: pageSize,
-    })
-    if (seq !== plazaSeq) return
-    items.value = Array.isArray(data?.items) ? data.items : []
-    pagination.value = data?.pagination || {
-      page: targetPage,
-      page_size: pageSize,
-      total_items: items.value.length,
+      total_items: nextItems.length,
       total_pages: 1,
     }
+    items.value = nextItems
+    pagination.value = nextPagination
+    loadError.value = ''
+    hasLoaded.value = true
+    writePlazaListCache(userKey, qk, { items: nextItems, pagination: nextPagination })
   } catch (e) {
-    if (seq !== plazaSeq) return
-    items.value = []
-    loadError.value = formatError(e, { action: '加载广场列表' })
+    if (!isMounted || seq !== plazaSeq) return
+    const msg = formatError(e, { action: '加载广场列表' })
+    if (!items.value.length || loadError.value) {
+      items.value = []
+      loadError.value = msg
+      hasLoaded.value = true
+    } else if (!servedFromCache) {
+      page.value = prevPage
+      activeSubject.value = prevSubject
+      sortBy.value = prevSort
+      notifyError(msg)
+    }
   } finally {
-    if (seq === plazaSeq) loading.value = false
+    if (isMounted && seq === plazaSeq) {
+      clearPendingTimers()
+      loading.value = false
+      showSkeleton.value = false
+      isRefreshing.value = false
+    }
   }
 }
 
 function handleSearch() {
-  loadPlaza(1)
+  const rollback = { page: page.value, subject: activeSubject.value, sort: sortBy.value }
+  loadPlaza(1, { rollback })
 }
 
 function selectSubject(subj) {
   if (activeSubject.value === subj) return
+  const rollback = { page: page.value, subject: activeSubject.value, sort: sortBy.value }
   activeSubject.value = subj
-  loadPlaza(1)
+  loadPlaza(1, { rollback })
 }
 
 function selectSort(nextSort) {
   if (sortBy.value === nextSort) return
+  const rollback = { page: page.value, subject: activeSubject.value, sort: sortBy.value }
   sortBy.value = nextSort
-  loadPlaza(1)
+  loadPlaza(1, { rollback })
 }
 
 function openPreview(lib) {
@@ -110,6 +314,7 @@ async function handleCardFork(lib) {
   const idemKey = makeIdempotencyKey('fork')
   try {
     const res = await libraryStore.forkAndSwitch(lib.id, {}, idemKey)
+    clearPlazaCache()
     const newLib = res?.library
     notifySuccess(`已 Fork「${newLib?.name || lib.name}」并切换进入`)
     if (newLib?.id) emit('open-library', newLib.id)
@@ -121,13 +326,19 @@ async function handleCardFork(lib) {
 }
 
 onMounted(() => {
-  loadSubjects()
-  loadPlaza(1)
+  loadInitial({ background: hasLoaded.value })
+})
+
+onUnmounted(() => {
+  isMounted = false
+  plazaSeq += 1
+  subjectsSeq += 1
+  clearPendingTimers()
 })
 </script>
 
 <template>
-  <div class="page-scroll">
+  <div class="page-scroll plaza-page">
     <div class="page-inner page-inner--wide">
       <header class="page-head">
         <div>
@@ -143,7 +354,7 @@ onMounted(() => {
             type="button"
             class="btn btn-secondary btn-sm"
             :disabled="loading"
-            @click="loadPlaza(page)"
+            @click="loadPlaza(page, { refreshSubjects: true })"
           >
             <AppIcon name="refresh" :size="14" />
             <span>刷新</span>
@@ -187,7 +398,7 @@ onMounted(() => {
         </div>
       </section>
 
-      <!-- 学科筛选 Chip 行 -->
+      <!-- 学科筛选 Chip 行（冷加载骨架期间预留等高占位，避免并发就绪后纵向 CLS 跳动） -->
       <div v-if="subjects.length" class="plaza-chips" role="group" aria-label="按学科筛选">
         <button
           type="button"
@@ -209,9 +420,12 @@ onMounted(() => {
           <span class="plaza-chip-count">{{ s.count }}</span>
         </button>
       </div>
+      <div v-else-if="!hasLoaded && showSkeleton" class="plaza-chips plaza-chips--skeleton" aria-hidden="true">
+        <span v-for="i in 5" :key="i" class="sk-chip"></span>
+      </div>
 
-      <!-- 加载骨架屏 -->
-      <div v-if="loading" class="plaza-grid" role="status" aria-busy="true" aria-label="加载广场知识库">
+      <!-- 延迟冷加载骨架屏（仅首次无缓存且超过 160ms 才渲染） -->
+      <div v-if="!hasLoaded && showSkeleton" class="plaza-grid" role="status" aria-busy="true" aria-label="加载广场知识库">
         <div v-for="i in 6" :key="i" class="card plaza-skeleton">
           <div class="sk-line sk-title"></div>
           <div class="sk-line sk-desc"></div>
@@ -219,13 +433,22 @@ onMounted(() => {
         </div>
       </div>
 
+      <!-- 快响应冷加载 160ms 内静默占位（零骨架闪烁） -->
+      <div v-else-if="!hasLoaded" class="plaza-pending" aria-hidden="true"></div>
+
       <!-- 错误重试态（与空态严格区分） -->
-      <div v-else-if="loadError" class="empty-state plaza-error" role="alert">
+      <div v-else-if="loadError && !items.length" class="empty-state plaza-error" role="alert">
         <div class="empty-state-icon"><AppIcon name="alertCircle" :size="32" /></div>
         <div class="empty-state-title">广场加载失败</div>
         <p class="empty-state-desc">{{ loadError }}</p>
         <div class="empty-state-action">
-          <button type="button" class="btn btn-primary btn-sm" @click="loadPlaza(page)">重试</button>
+          <button
+            type="button"
+            class="btn btn-primary btn-sm"
+            @click="loadPlaza(page, { refreshSubjects: !subjects.length })"
+          >
+            重试
+          </button>
         </div>
       </div>
 
@@ -236,13 +459,29 @@ onMounted(() => {
         <p class="empty-state-desc">尝试更换搜索关键词或学科筛选条件，也可以把自己的知识库发布到广场。</p>
       </div>
 
-      <!-- 知识库卡片网格 -->
+      <!-- 知识库卡片网格（切标签/搜索/排序/翻页时保持挂载，仅慢请求 >180ms 轻微降透明） -->
       <template v-else>
-        <div class="plaza-grid">
+        <div
+          class="plaza-grid"
+          :class="{ 'is-refreshing': isRefreshing }"
+          :aria-busy="isRefreshing || undefined"
+        >
           <article v-for="lib in items" :key="lib.id" class="card plaza-card">
             <div class="pc-head">
               <h2 class="pc-name" :title="lib.name">{{ lib.name }}</h2>
-              <span v-if="lib.subject" class="tag tag-primary tag-sm">{{ lib.subject }}</span>
+            </div>
+
+            <div v-if="cardSubjects(lib).all.length" class="pc-subjects">
+              <span
+                v-for="subj in cardSubjects(lib).visible"
+                :key="subj"
+                class="tag tag-primary tag-sm"
+              >{{ subj }}</span>
+              <span
+                v-if="cardSubjects(lib).overflowCount > 0"
+                class="tag tag-plain tag-sm pc-subject-more"
+                :title="cardSubjects(lib).overflowTitle"
+              >+{{ cardSubjects(lib).overflowCount }}</span>
             </div>
 
             <div class="pc-author">
@@ -315,7 +554,12 @@ onMounted(() => {
         </div>
 
         <!-- 分页 -->
-        <nav v-if="pagination.total_pages > 1" class="plaza-pager" aria-label="分页导航">
+        <nav
+          v-if="pagination.total_pages > 1"
+          class="plaza-pager"
+          :class="{ 'is-refreshing': isRefreshing }"
+          aria-label="分页导航"
+        >
           <button
             type="button"
             class="btn btn-secondary btn-sm"
@@ -349,6 +593,12 @@ onMounted(() => {
 </template>
 
 <style scoped>
+.plaza-page {
+  flex: 1 1 auto;
+  min-width: 0;
+  width: 100%;
+}
+
 .plaza-head-actions {
   display: flex;
   align-items: center;
@@ -434,7 +684,21 @@ onMounted(() => {
   align-items: center;
   flex-wrap: wrap;
   gap: 8px;
+  min-height: 30px;
   margin-bottom: 18px;
+}
+
+.sk-chip {
+  display: inline-block;
+  width: 72px;
+  height: 28px;
+  border-radius: var(--radius-full);
+  background: var(--color-bg-hover);
+  animation: sk-pulse 1.2s ease-in-out infinite;
+}
+
+.plaza-pending {
+  min-height: 240px;
 }
 
 .plaza-chip {
@@ -472,6 +736,12 @@ onMounted(() => {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
   gap: 16px;
+  transition: opacity 0.15s ease;
+}
+
+.plaza-grid.is-refreshing,
+.plaza-pager.is-refreshing {
+  opacity: 0.65;
 }
 
 .plaza-card {
@@ -502,6 +772,17 @@ onMounted(() => {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.pc-subjects {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.pc-subject-more {
+  cursor: help;
 }
 
 .pc-author {

@@ -46,13 +46,14 @@ import {
   forkLibrary,
 } from '../api/libraries.js'
 import { useLibraryStore } from '../stores/libraryStore.js'
-import PlazaView from './PlazaView.vue'
+import PlazaView, { clearPlazaCache } from './PlazaView.vue'
 
 const PLAZA_ITEMS = [
   {
     id: 'lib_pub_ds',
     name: '数据结构核心精讲',
     subject: '数据结构',
+    subjects: ['数据结构', '算法', '图论', '动态规划', '离散数学'],
     description: '涵盖链表、树、图与排序算法的完整知识图谱',
     visibility: 'public',
     owner_id: 2,
@@ -165,6 +166,7 @@ function mountPlaza(onOpenLibrary = vi.fn()) {
 let mounted
 
 beforeEach(() => {
+  clearPlazaCache()
   listPlazaSubjects.mockResolvedValue({
     data: { subjects: [{ subject: '数据结构', count: 3 }, { subject: '操作系统', count: 1 }] },
   })
@@ -193,10 +195,12 @@ beforeEach(() => {
 })
 
 afterEach(() => {
+  vi.useRealTimers()
   if (mounted) {
     mounted.destroy()
     mounted = null
   }
+  clearPlazaCache()
   document.body.innerHTML = ''
   vi.clearAllMocks()
 })
@@ -274,6 +278,273 @@ describe('PlazaView 发现、筛选与错误空态', () => {
     await flush()
     expect(mounted.host.textContent).toContain('暂无匹配公开知识库')
   })
+
+  it('卡片展示多学科标签（最多 3 个 + +N 溢出徽标与 tooltip）', async () => {
+    mounted = mountPlaza()
+    await flush()
+
+    const firstCard = mounted.host.querySelector('.plaza-card')
+    expect(firstCard).toBeTruthy()
+    const subjectTags = [...firstCard.querySelectorAll('.pc-subjects .tag-primary')].map((el) =>
+      el.textContent.trim(),
+    )
+    expect(subjectTags).toEqual(['数据结构', '算法', '图论'])
+
+    const moreBadge = firstCard.querySelector('.pc-subject-more')
+    expect(moreBadge).toBeTruthy()
+    expect(moreBadge.textContent.trim()).toBe('+2')
+    expect(moreBadge.getAttribute('title')).toContain('动态规划')
+    expect(moreBadge.getAttribute('title')).toContain('离散数学')
+  })
+
+  it('零闪烁体验：快响应冷加载不闪骨架屏，慢冷加载 160ms 后才显示骨架屏', async () => {
+    vi.useFakeTimers()
+    let resolveList
+    let resolveSubjects
+    listPlazaLibraries.mockImplementationOnce(
+      () => new Promise((resolve) => { resolveList = resolve }),
+    )
+    listPlazaSubjects.mockImplementationOnce(
+      () => new Promise((resolve) => { resolveSubjects = resolve }),
+    )
+
+    mounted = mountPlaza()
+    await nextTick()
+
+    // 100ms 时仍无骨架屏闪烁
+    vi.advanceTimersByTime(100)
+    await nextTick()
+    expect(mounted.host.querySelector('.plaza-skeleton')).toBeNull()
+
+    // 超过 160ms 后才展示冷加载骨架屏
+    vi.advanceTimersByTime(70)
+    await nextTick()
+    expect(mounted.host.querySelectorAll('.plaza-skeleton')).toHaveLength(6)
+
+    // 并发响应就绪后一次性替换，骨架屏消失
+    resolveSubjects({ data: { subjects: [{ subject: '数据结构', count: 3 }] } })
+    resolveList({
+      data: {
+        items: PLAZA_ITEMS,
+        pagination: { page: 1, page_size: 12, total_items: 2, total_pages: 1 },
+      },
+    })
+    await flush()
+    expect(mounted.host.querySelector('.plaza-skeleton')).toBeNull()
+    expect(mounted.host.querySelectorAll('.plaza-card')).toHaveLength(2)
+  })
+
+  it('零闪烁交互：点击标签/排序/搜索/翻页期间不卸载网格、不闪骨架屏，仅超 180ms 显示 .is-refreshing', async () => {
+    vi.useFakeTimers()
+    mounted = mountPlaza()
+    await flush()
+    expect(mounted.host.querySelectorAll('.plaza-card')).toHaveLength(2)
+
+    // 点击学科标签触发挂起请求
+    let resolveTag
+    listPlazaLibraries.mockImplementationOnce(
+      () => new Promise((resolve) => { resolveTag = resolve }),
+    )
+    const chip = [...mounted.host.querySelectorAll('.plaza-chip')].find((b) =>
+      b.textContent.includes('操作系统'),
+    )
+    expect(chip).toBeTruthy()
+    chip.click()
+    await nextTick()
+
+    // 立即检查：旧卡片仍在 DOM 中，没有骨架屏，也没有 is-refreshing
+    const grid = mounted.host.querySelector('.plaza-grid')
+    expect(grid).toBeTruthy()
+    expect(mounted.host.querySelector('.plaza-skeleton')).toBeNull()
+    expect(mounted.host.querySelectorAll('.plaza-card')).toHaveLength(2)
+    expect(grid.classList.contains('is-refreshing')).toBe(false)
+
+    // 120ms 内不降透明
+    vi.advanceTimersByTime(120)
+    await nextTick()
+    expect(grid.classList.contains('is-refreshing')).toBe(false)
+
+    // 超过 180ms 才加 .is-refreshing，且仍无骨架屏
+    vi.advanceTimersByTime(80)
+    await nextTick()
+    expect(mounted.host.querySelector('.plaza-skeleton')).toBeNull()
+    expect(mounted.host.querySelector('.plaza-grid').classList.contains('is-refreshing')).toBe(true)
+
+    // 响应返回后更新内容并清除 .is-refreshing
+    resolveTag({
+      data: {
+        items: [PLAZA_ITEMS[1]],
+        pagination: { page: 1, page_size: 12, total_items: 1, total_pages: 1 },
+      },
+    })
+    await flush()
+    expect(mounted.host.querySelector('.plaza-grid').classList.contains('is-refreshing')).toBe(false)
+    expect(mounted.host.querySelectorAll('.plaza-card')).toHaveLength(1)
+    expect(mounted.host.textContent).toContain('操作系统原理')
+  })
+
+  it('重进广场命中同用户 SWR 缓存立绘零闪烁，并在后台静默刷新', async () => {
+    mounted = mountPlaza()
+    await flush()
+    expect(mounted.host.querySelectorAll('.plaza-card')).toHaveLength(2)
+
+    // 卸载离开广场
+    mounted.destroy()
+    mounted = null
+
+    // 再次进入广场，接口挂起中仍应立绘缓存内容且无骨架屏
+    let resolveRevalidate
+    listPlazaLibraries.mockImplementationOnce(
+      () => new Promise((resolve) => { resolveRevalidate = resolve }),
+    )
+    listPlazaSubjects.mockImplementationOnce(
+      () => new Promise((resolve) => resolve({ data: { subjects: [{ subject: '数据结构', count: 3 }] } })),
+    )
+
+    mounted = mountPlaza()
+    await nextTick()
+    expect(mounted.host.querySelector('.plaza-skeleton')).toBeNull()
+    expect(mounted.host.querySelectorAll('.plaza-card')).toHaveLength(2)
+    expect(mounted.host.textContent).toContain('数据结构核心精讲')
+
+    // 后台刷新返回更新后的数据，静默替换
+    resolveRevalidate({
+      data: {
+        items: [PLAZA_ITEMS[1]],
+        pagination: { page: 1, page_size: 12, total_items: 1, total_pages: 1 },
+      },
+    })
+    await flush()
+    expect(mounted.host.querySelectorAll('.plaza-card')).toHaveLength(1)
+    expect(mounted.host.textContent).toContain('操作系统原理')
+  })
+
+  it('温加载翻页失败与切学科失败自动回滚 page / activeSubject，按钮保持可重试', async () => {
+    listPlazaLibraries.mockResolvedValueOnce({
+      data: {
+        items: PLAZA_ITEMS,
+        pagination: { page: 1, page_size: 12, total_items: 24, total_pages: 2 },
+      },
+    })
+    mounted = mountPlaza()
+    await flush()
+
+    // 1. 第 1 页 -> 点「下一页」失败 -> page 回滚回 1，「下一页」保持可用且再次点击可重试成功
+    listPlazaLibraries.mockRejectedValueOnce(new Error('page 2 fail'))
+    const nextBtn = [...mounted.host.querySelectorAll('.plaza-pager button')].find((b) =>
+      b.textContent.includes('下一页'),
+    )
+    expect(nextBtn).toBeTruthy()
+    expect(nextBtn.disabled).toBe(false)
+    nextBtn.click()
+    await flush()
+
+    expect(mounted.host.querySelectorAll('.plaza-card')).toHaveLength(2)
+    expect(nextBtn.disabled).toBe(false)
+
+    listPlazaLibraries.mockResolvedValueOnce({
+      data: {
+        items: [PLAZA_ITEMS[1]],
+        pagination: { page: 2, page_size: 12, total_items: 24, total_pages: 2 },
+      },
+    })
+    nextBtn.click()
+    await flush()
+    expect(listPlazaLibraries).toHaveBeenLastCalledWith(expect.objectContaining({ page: 2 }))
+    expect(mounted.host.querySelectorAll('.plaza-card')).toHaveLength(1)
+
+    // 2. 点击学科 Chip 失败 -> activeSubject 回滚，再次点击同一 Chip 可重新发起请求
+    listPlazaLibraries.mockRejectedValueOnce(new Error('subject fail'))
+    const osChip = [...mounted.host.querySelectorAll('.plaza-chip')].find((b) =>
+      b.textContent.includes('操作系统'),
+    )
+    expect(osChip).toBeTruthy()
+    osChip.click()
+    await flush()
+    expect(osChip.classList.contains('active')).toBe(false)
+
+    listPlazaLibraries.mockResolvedValueOnce({
+      data: {
+        items: [PLAZA_ITEMS[1]],
+        pagination: { page: 1, page_size: 12, total_items: 1, total_pages: 1 },
+      },
+    })
+    osChip.click()
+    await flush()
+    expect(osChip.classList.contains('active')).toBe(true)
+    expect(listPlazaLibraries).toHaveBeenLastCalledWith(
+      expect.objectContaining({ subject: '操作系统', page: 1 }),
+    )
+  })
+
+  it('冷加载学科与列表同失败后点击重试会重新加载学科 Chip；冷加载中途点排序也不丢学科 Chip', async () => {
+    // 场景 A：冷加载双失败 -> 点击「重试」恢复学科 Chip 与列表
+    listPlazaSubjects.mockRejectedValueOnce(new Error('subj offline'))
+    listPlazaLibraries.mockRejectedValueOnce(new Error('list offline'))
+    mounted = mountPlaza()
+    await flush()
+    expect(mounted.host.querySelectorAll('.plaza-chip')).toHaveLength(0)
+
+    listPlazaSubjects.mockResolvedValueOnce({
+      data: { subjects: [{ subject: '数据结构', count: 3 }] },
+    })
+    listPlazaLibraries.mockResolvedValueOnce({
+      data: {
+        items: PLAZA_ITEMS,
+        pagination: { page: 1, page_size: 12, total_items: 2, total_pages: 1 },
+      },
+    })
+    const retryBtn = [...mounted.host.querySelectorAll('button')].find((b) =>
+      b.textContent.includes('重试'),
+    )
+    retryBtn.click()
+    await flush()
+    expect(mounted.host.querySelectorAll('.plaza-chip').length).toBeGreaterThan(0)
+    expect(mounted.host.textContent).toContain('数据结构')
+
+    // 场景 B：新冷加载挂起期间提前点「最新发布」排序，首屏返回的 subjects 仍应保留
+    mounted.destroy()
+    mounted = null
+    clearPlazaCache()
+
+    let resolveInitSubjects
+    let resolveInitList
+    listPlazaSubjects.mockImplementationOnce(
+      () => new Promise((resolve) => { resolveInitSubjects = resolve }),
+    )
+    listPlazaLibraries.mockImplementationOnce(
+      () => new Promise((resolve) => { resolveInitList = resolve }),
+    )
+
+    mounted = mountPlaza()
+    await nextTick()
+
+    // 在 loadInitial 尚未返回前点击「最新发布」
+    listPlazaLibraries.mockResolvedValueOnce({
+      data: {
+        items: [PLAZA_ITEMS[1]],
+        pagination: { page: 1, page_size: 12, total_items: 1, total_pages: 1 },
+      },
+    })
+    const recentBtn = [...mounted.host.querySelectorAll('button')].find((b) =>
+      b.textContent.includes('最新发布'),
+    )
+    recentBtn.click()
+    await flush()
+
+    resolveInitSubjects({ data: { subjects: [{ subject: '操作系统', count: 5 }] } })
+    resolveInitList({
+      data: {
+        items: PLAZA_ITEMS,
+        pagination: { page: 1, page_size: 12, total_items: 2, total_pages: 1 },
+      },
+    })
+    await flush()
+    expect(mounted.host.querySelectorAll('.plaza-chip').length).toBeGreaterThan(0)
+    expect(mounted.host.textContent).toContain('操作系统')
+    // 列表仍保持用户选中的「最新发布」结果（1 张卡），不被过期 init 覆盖
+    expect(mounted.host.querySelectorAll('.plaza-card')).toHaveLength(1)
+  })
 })
 
 describe('PlazaDetailModal 只读预览与一键 Fork 切库', () => {
@@ -334,5 +605,89 @@ describe('PlazaDetailModal 只读预览与一键 Fork 切库', () => {
     expect(forkLibrary).toHaveBeenCalledWith('lib_pub_ds', {}, 'fork_test_idem_001')
     const libStore = useLibraryStore()
     expect(libStore.activeLibraryId).toBe('lib_forked_new')
+  })
+
+  it('PlazaDetailModal 头部展示全部多学科标签，且同库重开走 SWR 零闪烁', async () => {
+    vi.useFakeTimers()
+    mounted = mountPlaza()
+    await flush()
+
+    const previewBtn = [...mounted.host.querySelectorAll('button')].find((b) =>
+      b.textContent.trim() === '预览',
+    )
+    previewBtn.click()
+    await flush()
+
+    const dialog = mounted.host.querySelector('dialog')
+    const headerTags = [...dialog.querySelectorAll('.pd-subjects .tag-primary')].map((el) =>
+      el.textContent.trim(),
+    )
+    expect(headerTags).toEqual(['数据结构', '算法', '图论', '动态规划', '离散数学'])
+
+    // 关闭再重开同一个库，即使刷新请求挂起超过 200ms 也不闪「正在加载只读预览」
+    const closeBtn = dialog.querySelector('button[aria-label="关闭预览"]')
+    closeBtn.click()
+    await flush()
+
+    let resolveReopen
+    getPlazaDetail.mockImplementationOnce(
+      () => new Promise((resolve) => { resolveReopen = resolve }),
+    )
+    previewBtn.click()
+    await nextTick()
+    vi.advanceTimersByTime(250)
+    await nextTick()
+
+    expect(dialog.textContent).toContain('二叉树')
+    expect(dialog.textContent).not.toContain('正在加载只读预览')
+
+    resolveReopen({ data: PLAZA_DETAIL })
+    await flush()
+  })
+
+  it('PlazaDetailModal 从 lib_pub_ds 切到 lib_pub_os 挂起加载期间清空旧库标题与节点，防止跨库残留', async () => {
+    mounted = mountPlaza()
+    await flush()
+
+    const previewBtns = [...mounted.host.querySelectorAll('button')].filter(
+      (b) => b.textContent.trim() === '预览',
+    )
+    expect(previewBtns).toHaveLength(2)
+
+    // 先打开 lib_pub_ds
+    previewBtns[0].click()
+    await flush()
+    const dialog = mounted.host.querySelector('dialog')
+    expect(dialog.textContent).toContain('数据结构核心精讲')
+    expect(dialog.textContent).toContain('二叉树')
+
+    // 关闭后切换预览 lib_pub_os（请求挂起）
+    dialog.querySelector('button[aria-label="关闭预览"]').click()
+    await flush()
+
+    let resolveOsDetail
+    getPlazaDetail.mockImplementationOnce(
+      () => new Promise((resolve) => { resolveOsDetail = resolve }),
+    )
+    previewBtns[1].click()
+    await nextTick()
+
+    expect(dialog.textContent).not.toContain('数据结构核心精讲')
+    expect(dialog.textContent).not.toContain('二叉树')
+
+    resolveOsDetail({
+      data: {
+        library: { ...PLAZA_ITEMS[1] },
+        graph: {
+          nodes: [{ id: 'n_proc', name: '进程调度', subject: '操作系统', summary: 'CPU 调度算法' }],
+          edges: [],
+        },
+        kb_tree: [],
+        sample_quizzes: [],
+      },
+    })
+    await flush()
+    expect(dialog.textContent).toContain('操作系统原理')
+    expect(dialog.textContent).toContain('进程调度')
   })
 })

@@ -10,7 +10,7 @@
  *
  * 严格使用原生 <dialog closedby="any"> + useModalDialog（Modern Web Guidance），图标全部走 AppIcon。
  */
-import { computed, reactive, ref, watch } from 'vue'
+import { computed, onUnmounted, reactive, ref, watch } from 'vue'
 import {
   acceptLibraryInvite,
   addLibraryMember,
@@ -60,9 +60,12 @@ const myUserId = computed(() => authStore.user?.id ?? null)
 
 const activeTab = ref('members') // 'members' | 'lineage'
 
+const COLD_LOADING_DELAY_MS = 150
+
 // ─── 成员与邀请状态 ───
-const membersLoading = ref(false)
+const showMembersLoading = ref(false)
 const membersError = ref('')
+const loadedMembersLibId = ref('')
 const ownerInfo = ref(null)
 const members = ref([])
 const invites = ref([])
@@ -74,14 +77,57 @@ const busyMemberId = ref(null)
 const revokingCode = ref('')
 
 // ─── 血缘与贡献状态 ───
-const lineageLoading = ref(false)
+const showLineageLoading = ref(false)
 const lineageError = ref('')
+const loadedLineageLibId = ref('')
 const lineage = ref(null)
 
 // ─── 独立领码加入状态 ───
 const joinCode = ref('')
 const joining = ref(false)
 const joinError = ref('')
+
+const hasMembersData = computed(
+  () => Boolean(targetLib.value?.id) && loadedMembersLibId.value === targetLib.value.id,
+)
+const hasLineageData = computed(
+  () => Boolean(targetLib.value?.id) && loadedLineageLibId.value === targetLib.value.id && lineage.value !== null,
+)
+
+let membersSeq = 0
+let lineageSeq = 0
+let membersLoadingTimer = null
+let lineageLoadingTimer = null
+
+function clearMembersTimer() {
+  if (membersLoadingTimer != null) {
+    clearTimeout(membersLoadingTimer)
+    membersLoadingTimer = null
+  }
+}
+
+function clearLineageTimer() {
+  if (lineageLoadingTimer != null) {
+    clearTimeout(lineageLoadingTimer)
+    lineageLoadingTimer = null
+  }
+}
+
+function resetMembersState() {
+  loadedMembersLibId.value = ''
+  ownerInfo.value = null
+  members.value = []
+  invites.value = []
+  membersError.value = ''
+  showMembersLoading.value = false
+}
+
+function resetLineageState() {
+  loadedLineageLibId.value = ''
+  lineage.value = null
+  lineageError.value = ''
+  showLineageLoading.value = false
+}
 
 const ROLE_LABELS = {
   owner: '所有者',
@@ -93,45 +139,118 @@ const ROLE_LABELS = {
 async function loadMembersAndInvites() {
   const libId = targetLib.value?.id
   if (!libId) return
-  membersLoading.value = true
+  const seq = ++membersSeq
+  const isCold = loadedMembersLibId.value !== libId
+  clearMembersTimer()
+  if (isCold) {
+    resetMembersState()
+    membersLoadingTimer = setTimeout(() => {
+      if (seq === membersSeq && loadedMembersLibId.value !== libId) {
+        showMembersLoading.value = true
+      }
+    }, COLD_LOADING_DELAY_MS)
+  } else {
+    showMembersLoading.value = false
+  }
   membersError.value = ''
   try {
     const reqs = [listLibraryMembers(libId)]
     if (isOwner.value) reqs.push(listLibraryInvites(libId))
     const [mRes, iRes] = await Promise.all(reqs)
+    if (seq !== membersSeq) return
     ownerInfo.value = mRes.data?.owner || null
     members.value = Array.isArray(mRes.data?.members) ? mRes.data.members : []
     invites.value = iRes ? (Array.isArray(iRes.data?.invites) ? iRes.data.invites : []) : []
+    loadedMembersLibId.value = libId
   } catch (e) {
-    membersError.value = formatError(e, { action: '加载成员列表' })
+    if (seq !== membersSeq) return
+    const msg = formatError(e, { action: '加载成员列表' })
+    if (loadedMembersLibId.value !== libId) {
+      membersError.value = msg
+    } else {
+      notifyError(msg)
+    }
   } finally {
-    membersLoading.value = false
+    if (seq === membersSeq) {
+      clearMembersTimer()
+      showMembersLoading.value = false
+    }
   }
 }
 
 async function loadLineage() {
   const libId = targetLib.value?.id
   if (!libId) return
-  lineageLoading.value = true
+  const seq = ++lineageSeq
+  const isCold = loadedLineageLibId.value !== libId || lineage.value === null
+  clearLineageTimer()
+  if (isCold) {
+    resetLineageState()
+    lineageLoadingTimer = setTimeout(() => {
+      if (seq === lineageSeq && loadedLineageLibId.value !== libId) {
+        showLineageLoading.value = true
+      }
+    }, COLD_LOADING_DELAY_MS)
+  } else {
+    showLineageLoading.value = false
+  }
   lineageError.value = ''
   try {
     const { data } = await getLibraryLineage(libId)
+    if (seq !== lineageSeq) return
     lineage.value = data || null
+    loadedLineageLibId.value = libId
   } catch (e) {
-    lineageError.value = formatError(e, { action: '加载血缘与贡献统计' })
+    if (seq !== lineageSeq) return
+    const msg = formatError(e, { action: '加载血缘与贡献统计' })
+    if (loadedLineageLibId.value !== libId) {
+      lineageError.value = msg
+    } else {
+      notifyError(msg)
+    }
   } finally {
-    lineageLoading.value = false
+    if (seq === lineageSeq) {
+      clearLineageTimer()
+      showLineageLoading.value = false
+    }
   }
 }
 
 watch(
-  () => [props.visible, props.mode, targetLib.value?.id],
-  ([vis]) => {
-    if (!vis) return
+  [() => props.visible, () => props.mode, () => targetLib.value?.id],
+  ([vis, _mode, libId], prev) => {
+    const prevLibId = prev?.[2]
+    if (!vis) {
+      membersSeq += 1
+      lineageSeq += 1
+      clearMembersTimer()
+      clearLineageTimer()
+      showMembersLoading.value = false
+      showLineageLoading.value = false
+      return
+    }
     if (isJoinMode.value) {
+      membersSeq += 1
+      lineageSeq += 1
+      clearMembersTimer()
+      clearLineageTimer()
+      showMembersLoading.value = false
+      showLineageLoading.value = false
       joinCode.value = ''
       joinError.value = ''
       return
+    }
+    if (prevLibId !== undefined && prevLibId !== libId) {
+      membersSeq += 1
+      lineageSeq += 1
+      clearMembersTimer()
+      clearLineageTimer()
+    }
+    if (loadedMembersLibId.value && loadedMembersLibId.value !== libId) {
+      resetMembersState()
+    }
+    if (loadedLineageLibId.value && loadedLineageLibId.value !== libId) {
+      resetLineageState()
     }
     inviteForm.username = ''
     inviteForm.role = 'viewer'
@@ -148,6 +267,13 @@ watch(activeTab, (tab) => {
   if (!props.visible || isJoinMode.value) return
   if (tab === 'lineage') loadLineage()
   else loadMembersAndInvites()
+})
+
+onUnmounted(() => {
+  membersSeq += 1
+  lineageSeq += 1
+  clearMembersTimer()
+  clearLineageTimer()
 })
 
 async function handleAddMember() {
@@ -381,11 +507,12 @@ function formatDate(iso) {
       <div class="modal-body lc-body">
         <!-- Tab 1：成员与邀请 -->
         <div v-if="activeTab === 'members'" role="tabpanel" class="lc-pane">
-          <div v-if="membersLoading" class="lc-state" role="status">正在加载成员与邀请…</div>
-          <div v-else-if="membersError" class="lc-state lc-state--error" role="alert">
+          <div v-if="!hasMembersData && showMembersLoading" class="lc-state" role="status">正在加载成员与邀请…</div>
+          <div v-else-if="!hasMembersData && membersError" class="lc-state lc-state--error" role="alert">
             <span>{{ membersError }}</span>
             <button type="button" class="btn btn-secondary btn-sm" @click="loadMembersAndInvites">重试</button>
           </div>
+          <div v-else-if="!hasMembersData" class="lc-state lc-state--pending" aria-hidden="true"></div>
           <template v-else>
             <!-- 所有者邀请表单 -->
             <form v-if="isOwner" class="lc-inline-form" @submit.prevent="handleAddMember">
@@ -546,11 +673,12 @@ function formatDate(iso) {
 
         <!-- Tab 2：血缘与贡献 -->
         <div v-else role="tabpanel" class="lc-pane">
-          <div v-if="lineageLoading" class="lc-state" role="status">正在加载血缘与贡献统计…</div>
-          <div v-else-if="lineageError" class="lc-state lc-state--error" role="alert">
+          <div v-if="!hasLineageData && showLineageLoading" class="lc-state" role="status">正在加载血缘与贡献统计…</div>
+          <div v-else-if="!hasLineageData && lineageError" class="lc-state lc-state--error" role="alert">
             <span>{{ lineageError }}</span>
             <button type="button" class="btn btn-secondary btn-sm" @click="loadLineage">重试</button>
           </div>
+          <div v-else-if="!hasLineageData" class="lc-state lc-state--pending" aria-hidden="true"></div>
           <template v-else-if="lineage">
             <!-- 上游祖先链 -->
             <section class="lc-block">
@@ -732,6 +860,14 @@ function formatDate(iso) {
   display: flex;
   flex-direction: column;
   gap: 16px;
+}
+
+.lc-body {
+  min-height: 320px;
+}
+
+.lc-state--pending {
+  min-height: 120px;
 }
 
 .lc-join-form {

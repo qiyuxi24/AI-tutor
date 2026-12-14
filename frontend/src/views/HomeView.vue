@@ -800,12 +800,15 @@ const slideTransition = {
       </Transition>
 
       <!-- 知识库广场一级页面 -->
-      <PlazaView
-        v-if="viewMode === 'plaza'"
-        :key="viewEpoch"
-        @open-library="handleOpenLibraryView"
-        @join-invite="openJoinModal"
-      />
+      <Transition name="view-fade" v-bind="slideTransition">
+        <div v-if="viewMode === 'plaza'" class="plaza-layout" data-view="plaza">
+          <PlazaView
+            :key="viewEpoch"
+            @open-library="handleOpenLibraryView"
+            @join-invite="openJoinModal"
+          />
+        </div>
+      </Transition>
 
       <!-- 即时通讯（消息）一级页面 -->
       <ImView
@@ -990,6 +993,16 @@ const slideTransition = {
   position: absolute;
   top: 0;
   left: 0;
+}
+
+/* 知识库广场布局 */
+.plaza-layout {
+  width: 100%;
+  height: 100%;
+  position: absolute;
+  top: 0;
+  left: 0;
+  display: flex;
 }
 
 /* ── 左侧栏顶部的知识节点搜索（挂在卡片内，随侧栏一起收起） ──

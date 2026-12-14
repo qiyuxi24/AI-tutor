@@ -8,11 +8,13 @@
  *   - kb_tree: 递归目录树 [{ id, name, type, children? }]
  *   - sample_quizzes: [{ id, type, question, options, knowledge_point, difficulty }]
  */
-import { computed, ref, watch } from 'vue'
+import { computed, onUnmounted, ref, watch } from 'vue'
 import { getPlazaDetail, makeIdempotencyKey } from '../api/libraries.js'
 import { useLibraryStore } from '../stores/libraryStore.js'
 import { formatError } from '../utils/errorCodes.js'
 import { notifyError, notifySuccess } from '../utils/feedback.js'
+import { resolveLibrarySubjects } from '../utils/librarySubjects.js'
+import { clearPlazaCache } from '../utils/plazaCache.js'
 import { useModalDialog } from '../utils/useModalDialog.js'
 import AppIcon from './AppIcon.vue'
 
@@ -33,18 +35,26 @@ const { handleDialogClose } = useModalDialog(
   () => emit('close'),
 )
 
-const loading = ref(false)
+const COLD_LOADING_DELAY_MS = 150
+
+const showLoading = ref(false)
 const loadError = ref('')
+const loadedLibraryId = ref('')
 const detail = ref(null)
 const activeTab = ref('graph')
 const forking = ref(false)
 
-const lib = computed(() => detail.value?.library || null)
-const nodes = computed(() => detail.value?.graph?.nodes || [])
-const edges = computed(() => detail.value?.graph?.edges || [])
-const sampleQuizzes = computed(() => detail.value?.sample_quizzes || [])
+const hasDetail = computed(
+  () => Boolean(props.libraryId) && loadedLibraryId.value === props.libraryId && detail.value !== null,
+)
+const activeDetail = computed(() => (hasDetail.value ? detail.value : null))
+const lib = computed(() => activeDetail.value?.library || null)
+const libSubjects = computed(() => resolveLibrarySubjects(lib.value))
+const nodes = computed(() => activeDetail.value?.graph?.nodes || [])
+const edges = computed(() => activeDetail.value?.graph?.edges || [])
+const sampleQuizzes = computed(() => activeDetail.value?.sample_quizzes || [])
 const alreadyForkedId = computed(
-  () => detail.value?.already_forked_library_id || lib.value?.already_forked_library_id || null,
+  () => activeDetail.value?.already_forked_library_id || lib.value?.already_forked_library_id || null,
 )
 
 const nodeNameMap = computed(() => {
@@ -61,7 +71,7 @@ const flatKbTree = computed(() => {
       if (item.children?.length) walk(item.children, depth + 1)
     }
   }
-  walk(detail.value?.kb_tree || [], 0)
+  walk(activeDetail.value?.kb_tree || [], 0)
   return out
 })
 
@@ -127,33 +137,71 @@ const RELATION_LABELS = {
 }
 
 let detailSeq = 0
+let loadingTimer = null
+
+function clearLoadingTimer() {
+  if (loadingTimer != null) {
+    clearTimeout(loadingTimer)
+    loadingTimer = null
+  }
+}
 
 async function fetchDetail() {
-  if (!props.libraryId) return
+  const targetId = props.libraryId
+  if (!targetId) return
   const seq = ++detailSeq
-  loading.value = true
+  const isCold = loadedLibraryId.value !== targetId || detail.value === null
+  clearLoadingTimer()
+  if (isCold) {
+    detail.value = null
+    loadedLibraryId.value = ''
+    showLoading.value = false
+    loadingTimer = setTimeout(() => {
+      if (seq === detailSeq && loadedLibraryId.value !== targetId) {
+        showLoading.value = true
+      }
+    }, COLD_LOADING_DELAY_MS)
+  } else {
+    showLoading.value = false
+  }
   loadError.value = ''
   try {
-    const { data } = await getPlazaDetail(props.libraryId)
+    const { data } = await getPlazaDetail(targetId)
     if (seq !== detailSeq) return
     detail.value = data || null
+    loadedLibraryId.value = targetId
   } catch (e) {
     if (seq !== detailSeq) return
-    detail.value = null
-    loadError.value = formatError(e, { action: '加载知识库预览' })
+    const msg = formatError(e, { action: '加载知识库预览' })
+    if (loadedLibraryId.value !== targetId) {
+      detail.value = null
+      loadError.value = msg
+    } else {
+      notifyError(msg)
+    }
   } finally {
-    if (seq === detailSeq) loading.value = false
+    if (seq === detailSeq) {
+      clearLoadingTimer()
+      showLoading.value = false
+    }
   }
 }
 
 watch(
-  () => [props.visible, props.libraryId],
+  [() => props.visible, () => props.libraryId],
   ([vis, id]) => {
     if (!vis) {
       detailSeq += 1
+      clearLoadingTimer()
+      showLoading.value = false
       return
     }
     if (id) {
+      if (loadedLibraryId.value && loadedLibraryId.value !== id) {
+        detail.value = null
+        loadedLibraryId.value = ''
+        loadError.value = ''
+      }
       activeTab.value = 'graph'
       fetchDetail()
     }
@@ -161,14 +209,22 @@ watch(
   { immediate: true },
 )
 
+onUnmounted(() => {
+  detailSeq += 1
+  clearLoadingTimer()
+})
+
 async function handleFork() {
   if (!props.libraryId || forking.value) return
   forking.value = true
   const idemKey = makeIdempotencyKey('fork')
   try {
     const res = await libraryStore.forkAndSwitch(props.libraryId, {}, idemKey)
+    clearPlazaCache()
     const newLib = res?.library
-    notifySuccess(`已 Fork「${newLib?.name || lib.value?.name || '知识库'}」到我的库`)
+    const libName = newLib?.name || lib.value?.name || '知识库'
+    loadedLibraryId.value = ''
+    notifySuccess(`已 Fork「${libName}」到我的库`)
     emit('forked', newLib)
     if (newLib?.id) emit('open-library', newLib.id)
     emit('close')
@@ -199,7 +255,11 @@ async function handleOpenExistingFork() {
       <div class="pd-head-main">
         <div class="pd-title-row">
           <h1 :id="titleId" class="modal-title">{{ lib?.name || '知识库预览' }}</h1>
-          <span v-if="lib?.subject" class="tag tag-primary tag-sm">{{ lib.subject }}</span>
+        </div>
+        <div v-if="libSubjects.length" class="pd-subjects">
+          <span v-for="subj in libSubjects" :key="subj" class="tag tag-primary tag-sm">
+            {{ subj }}
+          </span>
         </div>
         <div v-if="lib" class="pd-meta">
           <span>作者 @{{ lib.owner_username || '未知' }}</span>
@@ -229,14 +289,16 @@ async function handleOpenExistingFork() {
     <div class="modal-body pd-body">
       <p v-if="lib?.description" class="pd-desc">{{ lib.description }}</p>
 
-      <div v-if="loading" class="pd-state" role="status" aria-busy="true">
+      <div v-if="!hasDetail && showLoading" class="pd-state" role="status" aria-busy="true">
         正在加载只读预览…
       </div>
 
-      <div v-else-if="loadError" class="pd-state pd-state--error" role="alert">
+      <div v-else-if="!hasDetail && loadError" class="pd-state pd-state--error" role="alert">
         <p>{{ loadError }}</p>
         <button type="button" class="btn btn-secondary btn-sm" @click="fetchDetail">重试</button>
       </div>
+
+      <div v-else-if="!hasDetail" class="pd-state pd-state--pending" aria-hidden="true"></div>
 
       <template v-else-if="detail">
         <!-- Tab 切换栏 -->
@@ -363,7 +425,7 @@ async function handleOpenExistingFork() {
         v-else
         type="button"
         class="btn btn-primary btn-sm"
-        :disabled="forking || loading || !!loadError"
+        :disabled="forking || !hasDetail || !!loadError"
         @click="handleFork"
       >
         <AppIcon name="gitFork" :size="14" />
@@ -418,6 +480,14 @@ async function handleOpenExistingFork() {
   min-width: 0;
 }
 
+.pd-subjects {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 6px;
+}
+
 .pd-meta {
   display: flex;
   align-items: center;
@@ -440,6 +510,11 @@ async function handleOpenExistingFork() {
   flex-direction: column;
   gap: 14px;
   padding-top: 16px;
+  min-height: 280px;
+}
+
+.pd-state--pending {
+  min-height: 120px;
 }
 
 .pd-desc {
