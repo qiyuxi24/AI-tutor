@@ -56,7 +56,7 @@ const candidateList = computed(() => {
 })
 
 watch(
-  () => [props.visible, props.initialMode],
+  [() => props.visible, () => props.initialMode],
   ([vis, initMode]) => {
     if (!vis) return
     mode.value = initMode === 'group' ? 'group' : 'dm'

@@ -724,7 +724,7 @@ describe('ActivityBar 消息角标与 LibraryCollabModal 协作群入口', () =>
     )
   })
 
-  it('ImGroupManageModal 支持自建群群主改名，协作群展示绑定提示', async () => {
+  it('ImGroupManageModal 打开仅请求一次详情（防 watch 死循环）、不清空编辑输入并支持改名，协作群关闭按钮右对齐', async () => {
     renameImGroup.mockResolvedValueOnce({
       data: { conversation: { ...CONV_GROUP, name: '新群名', display_name: '新群名' } },
     })
@@ -737,21 +737,61 @@ describe('ActivityBar 消息角标与 LibraryCollabModal 协作群入口', () =>
     convBtn.click()
     await flush()
 
+    // 清零计数，再打开群管理弹窗
+    getImConversation.mockClear()
     const manageBtn = [...mounted.host.querySelectorAll('button')].find((b) =>
       b.textContent.includes('群管理'),
     )
     manageBtn.click()
-    await flush()
+    await flush(12)
+
+    // 关键回归断言：只拉取 1 次详情，绝不因 _upsertConversation 触发 watch 死循环
+    expect(getImConversation).toHaveBeenCalledTimes(1)
+    expect(getImConversation).toHaveBeenCalledWith('conv_grp_1')
 
     const gmDialog = mounted.host.querySelector('.im-gm-dialog')
     const nameInput = gmDialog.querySelector('#im-gm-name')
     expect(nameInput.getAttribute('maxlength')).toBe('40')
     nameInput.value = '新群名'
     nameInput.dispatchEvent(new Event('input', { bubbles: true }))
-    nameInput.closest('form').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
+    const inviteInput = gmDialog.querySelector('input[aria-label="搜索要邀请的用户名"]')
+    inviteInput.value = 'carol'
+    inviteInput.dispatchEvent(new Event('input', { bubbles: true }))
+    // 即使会话列表再次更新（如 SSE 推送新消息），输入中的群名与搜索词也绝不被重置
+    useImStore().applyEvent({
+      type: 'im_conversation_updated',
+      action: 'read_synced',
+      conversation_id: 'conv_grp_1',
+      last_read_seq: 4,
+      unread_count: 0,
+      has_unread_mention: false,
+    })
+    await flush(6)
+    expect(nameInput.value).toBe('新群名')
+    expect(inviteInput.value).toBe('carol')
+
+    const saveBtn = [...gmDialog.querySelectorAll('button')].find((b) =>
+      b.textContent.includes('保存群名'),
+    )
+    saveBtn.click()
     await flush()
 
     expect(renameImGroup).toHaveBeenCalledWith('conv_grp_1', '新群名')
+
+    // 切到协作群（library_group）验证关闭按钮具备右对齐类
+    const archBtn = [...mounted.host.querySelectorAll('.im-conv-item')].find((b) =>
+      b.textContent.includes('已删课程库'),
+    )
+    archBtn.click()
+    await flush()
+    const libInfoBtn = [...mounted.host.querySelectorAll('button')].find((b) =>
+      b.textContent.includes('成员信息'),
+    )
+    libInfoBtn.click()
+    await flush()
+    const closeBtn = gmDialog.querySelector('.im-gm-close-btn')
+    expect(closeBtn).toBeTruthy()
+    expect(closeBtn.textContent.trim()).toBe('关闭')
   })
 
   it('Code Review 回归：@选人单次插入、自身 @所有人 不标红、图片失败可重试、群名 maxlength=40', async () => {

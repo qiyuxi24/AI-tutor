@@ -56,7 +56,7 @@ const busyDanger = ref(false)
 const existingMemberIds = computed(() => new Set(members.value.map((m) => Number(m.user_id))))
 
 watch(
-  () => [props.visible, conv.value?.id],
+  [() => props.visible, () => conv.value?.id],
   ([vis, cid]) => {
     if (!vis || !cid) return
     nameDraft.value = conv.value?.name || conv.value?.display_name || ''
@@ -363,7 +363,7 @@ async function handleDissolve() {
           <span>解散群聊</span>
         </button>
       </div>
-      <button type="button" class="btn btn-secondary btn-sm" @click="emit('close')">关闭</button>
+      <button type="button" class="btn btn-secondary btn-sm im-gm-close-btn" @click="emit('close')">关闭</button>
     </div>
   </dialog>
 </template>
@@ -504,6 +504,10 @@ async function handleDissolve() {
 
 .im-gm-footer {
   justify-content: space-between;
+}
+
+.im-gm-close-btn {
+  margin-left: auto;
 }
 
 .im-gm-danger-group {
