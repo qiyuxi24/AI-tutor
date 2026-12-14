@@ -372,6 +372,213 @@ def delete_user_rows(conn: sqlite3.Connection, user_id: int) -> None:
         conn.execute(f"DELETE FROM {table} WHERE {key} = ?", (user_id,))
 
 
+def _is_safe_im_path_segment(segment: str) -> bool:
+    """只允许单个安全路径段：拒绝空串、`.`、`..` 以及任何路径分隔符或 NUL。"""
+    if not segment or segment in (".", ".."):
+        return False
+    if "/" in segment or "\\" in segment or "\x00" in segment:
+        return False
+    return True
+
+
+def _safe_unlink_im_file(im_files_root: Path, resolved_root: Path, rel_path: str) -> None:
+    """严格边界受控删除单个孤儿附件，拒绝绝对路径、`..`/`.` 段、目录或根目录本身。"""
+    if not rel_path or "\x00" in rel_path:
+        return
+    p = Path(rel_path)
+    if p.is_absolute() or not p.parts or any(part in (".", "..") for part in p.parts):
+        return
+    try:
+        candidate = (im_files_root / rel_path).resolve()
+        candidate.relative_to(resolved_root)
+        if candidate == resolved_root or candidate.is_dir():
+            return
+        candidate.unlink()
+    except (OSError, ValueError):
+        pass
+
+
+def _safe_rmtree_im_conv_dir(im_files_root: Path, resolved_root: Path, conv_id: str) -> None:
+    """严格边界受控删除 0 成员会话附件目录，绝不删除 `files` 根或越界目录。"""
+    if not _is_safe_im_path_segment(conv_id):
+        return
+    try:
+        conv_dir = (im_files_root / conv_id).resolve()
+        conv_dir.relative_to(resolved_root)
+        if conv_dir == resolved_root:
+            return
+        shutil.rmtree(conv_dir, ignore_errors=True)
+    except (OSError, ValueError):
+        pass
+
+
+def purge_im_user(user_id: int) -> None:
+    """删除用户 U 时按多方安全口径清理 IM 独立库与磁盘附件（`DATA_ROOT/im/`）。
+
+    严格执行 `spec/SPEC-im-core.md` 7 步流程：
+      1. 删 `im_user_settings` / `im_friendships` / `im_friend_requests`；
+      2. 归档 U 拥有的 `library_group`；
+      3. 归档含 U 的 `dm`（保留对方历史只读，缺失用户展示「已注销用户」）；
+      4. 对 U 为 `owner` 的自建 `group`，按 `(joined_at ASC, user_id ASC)` 确定性转让；
+      5. 删 `im_members (user_id=U)` 与 U 未绑定的孤儿 `im_attachments (message_id IS NULL)`；
+      6. 显式清理已无任何成员的会话及其消息与附件；
+      7. 事务提交后尽力 `unlink` 孤儿文件并 `shutil.rmtree` 删除 0 成员会话附件目录。
+    """
+    im_dir_raw = getattr(settings, "im_dir", None)
+    if not im_dir_raw:
+        return
+    im_root = Path(im_dir_raw)
+    im_db_path = im_root / "im.db"
+    if not im_db_path.exists():
+        return
+
+    uid = int(user_id)
+    now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+    orphan_rel_paths: list[str] = []
+    empty_conv_ids: list[str] = []
+
+    conn = sqlite3.connect(str(im_db_path), timeout=10.0)
+    conn.row_factory = sqlite3.Row
+    try:
+        conn.execute("PRAGMA foreign_keys = ON")
+        conn.execute("PRAGMA busy_timeout = 10000")
+        conn.isolation_level = None
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            tables = {
+                r[0]
+                for r in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type = 'table'"
+                ).fetchall()
+            }
+
+            # 1. 隐私设置 / 好友关系 / 好友申请
+            if "im_user_settings" in tables:
+                conn.execute("DELETE FROM im_user_settings WHERE user_id = ?", (uid,))
+            if "im_friendships" in tables:
+                conn.execute(
+                    "DELETE FROM im_friendships WHERE user_low_id = ? OR user_high_id = ?",
+                    (uid, uid),
+                )
+            if "im_friend_requests" in tables:
+                conn.execute(
+                    "DELETE FROM im_friend_requests WHERE from_user_id = ? OR to_user_id = ?",
+                    (uid, uid),
+                )
+
+            if "im_conversations" in tables and "im_members" in tables:
+                # 2. 归档 U 拥有的 library_group
+                conn.execute(
+                    "UPDATE im_conversations SET archived = 1, updated_at = ?"
+                    " WHERE type = 'library_group' AND owner_id = ?",
+                    (now_iso, uid),
+                )
+
+                # 3. 归档含 U 的 dm
+                conn.execute(
+                    """
+                    UPDATE im_conversations
+                    SET archived = 1, updated_at = ?
+                    WHERE type = 'dm'
+                      AND id IN (SELECT conversation_id FROM im_members WHERE user_id = ?)
+                    """,
+                    (now_iso, uid),
+                )
+
+                # 4. 自建 group 群主按 (joined_at ASC, user_id ASC) 确定性转让
+                owned_groups = [
+                    str(r[0])
+                    for r in conn.execute(
+                        "SELECT id FROM im_conversations WHERE type = 'group' AND owner_id = ?",
+                        (uid,),
+                    ).fetchall()
+                ]
+                for conv_id in owned_groups:
+                    heir = conn.execute(
+                        """
+                        SELECT user_id FROM im_members
+                        WHERE conversation_id = ? AND user_id != ?
+                        ORDER BY joined_at ASC, user_id ASC
+                        LIMIT 1
+                        """,
+                        (conv_id, uid),
+                    ).fetchone()
+                    if heir is not None:
+                        new_owner_id = int(heir[0])
+                        conn.execute(
+                            "UPDATE im_members SET role = 'owner'"
+                            " WHERE conversation_id = ? AND user_id = ?",
+                            (conv_id, new_owner_id),
+                        )
+                        conn.execute(
+                            "UPDATE im_conversations SET owner_id = ?, updated_at = ?"
+                            " WHERE id = ?",
+                            (new_owner_id, now_iso, conv_id),
+                        )
+
+                # 5. 移除 U 的成员行 + 收集并删除 U 未绑定的孤儿附件
+                conn.execute("DELETE FROM im_members WHERE user_id = ?", (uid,))
+                if "im_attachments" in tables:
+                    orphan_rows = conn.execute(
+                        "SELECT rel_path FROM im_attachments"
+                        " WHERE uploader_id = ? AND message_id IS NULL",
+                        (uid,),
+                    ).fetchall()
+                    orphan_rel_paths = [str(r[0]) for r in orphan_rows if r[0]]
+                    conn.execute(
+                        "DELETE FROM im_attachments"
+                        " WHERE uploader_id = ? AND message_id IS NULL",
+                        (uid,),
+                    )
+
+                # 6. 找出已无任何 im_members 剩余的会话，显式删除附件/消息/会话
+                empty_conv_ids = [
+                    str(r[0])
+                    for r in conn.execute(
+                        """
+                        SELECT c.id
+                        FROM im_conversations c
+                        LEFT JOIN im_members m ON m.conversation_id = c.id
+                        WHERE m.conversation_id IS NULL
+                        """
+                    ).fetchall()
+                ]
+                for i in range(0, len(empty_conv_ids), 500):
+                    batch = empty_conv_ids[i : i + 500]
+                    marks = ",".join("?" * len(batch))
+                    if "im_attachments" in tables:
+                        conn.execute(
+                            f"DELETE FROM im_attachments WHERE conversation_id IN ({marks})",
+                            batch,
+                        )
+                    if "im_messages" in tables:
+                        conn.execute(
+                            f"DELETE FROM im_messages WHERE conversation_id IN ({marks})",
+                            batch,
+                        )
+                    conn.execute(
+                        f"DELETE FROM im_conversations WHERE id IN ({marks})",
+                        batch,
+                    )
+
+            conn.execute("COMMIT")
+        except BaseException:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            raise
+    finally:
+        conn.close()
+
+    # 7. 事务提交后严格受控清理孤儿文件与已删除会话的附件目录
+    im_files_root = im_root / "files"
+    if im_files_root.exists():
+        resolved_root = im_files_root.resolve()
+        for rel in orphan_rel_paths:
+            _safe_unlink_im_file(im_files_root, resolved_root, rel)
+        for conv_id in empty_conv_ids:
+            _safe_rmtree_im_conv_dir(im_files_root, resolved_root, conv_id)
+
+
 def purge_user_storage(user_id: int) -> None:
     """清掉该用户遗留在**各类介质**上的数据。
 
@@ -379,7 +586,8 @@ def purge_user_storage(user_id: int) -> None:
       · 五张表按 user_id 删行：conversations / agent_runs / llm_usage /
         agent_debug_logs / pending_notices；
       · 五个按用户分目录，整目录删：节点 MD、kb、rag、quiz、collector、llm；
-      · 两个单文件：画像 JSON（含老版 .md/.md.bak）与头像 PNG。
+      · 两个单文件：画像 JSON（含老版 .md/.md.bak）与头像 PNG；
+      · IM 独立库与附件目录：`purge_im_user`（多方安全清理：归档/继承/清孤儿）。
 
     必须排在事务提交之后调用：这些写入与文件删除**无法参与事务回滚**，顺序反了
     会出现「连接回滚了、文件却已删掉」的半残状态。
@@ -425,6 +633,8 @@ def purge_user_storage(user_id: int) -> None:
             (profile_dir / rel).unlink()
         except OSError:
             pass  # 本来就没有 / 目录不存在，不算失败
+
+    purge_im_user(user_id)
 
 
 def init_db() -> None:

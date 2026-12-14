@@ -70,6 +70,8 @@ def client(tmp_path, monkeypatch):
     monkeypatch.setattr(settings, "conversations_db", str(tmp_path / "conversations.db"))
     # 头像目录同理：不指到 tmp 的话，"删号清头像"的断言会去删开发机上真实的头像文件
     monkeypatch.setattr(settings, "profiles_dir", str(tmp_path / "profiles"))
+    # IM 存储目录同理：绝不触碰开发机真实 data/im/
+    monkeypatch.setattr(settings, "im_dir", str(tmp_path / "im"))
     init_db()
 
     # 记录型库（agent_runs + llm_usage；主系统落 backend/app/data/agent_runs）
@@ -916,3 +918,309 @@ def test_usage_summary_tolerates_missing_db(tmp_path, monkeypatch):
     assert out["total"]["calls"] == 0
     assert out["total"]["cache_hit_rate"] == 0.0
     assert out["groups"] == []
+
+
+# ---------- IM 删号多方清理（im-core） ----------
+
+def test_delete_user_purges_im_data_transfers_group_and_archives_dm(client, tmp_path):
+    """删号须清理 IM 设置/好友/申请、归档自有 library_group 与 DM、确定性转让群主、清理孤儿附件与 0 成员会话及磁盘文件。"""
+    headers = _auth(client)
+    # 补充 carol (uid=3) 与 dave (uid=4)
+    conn = sqlite3.connect(settings.db_path)
+    try:
+        with conn:
+            conn.execute(
+                "INSERT INTO users (id, username, password_hash, role, status) VALUES "
+                "(3, 'carol', 'placeholder', 'user', 'active'),"
+                "(4, 'dave',  'placeholder', 'user', 'active')"
+            )
+    finally:
+        conn.close()
+
+    im_root = Path(settings.im_dir)
+    im_files = im_root / "files"
+    im_root.mkdir(parents=True, exist_ok=True)
+    im_db = im_root / "im.db"
+
+    conn = sqlite3.connect(str(im_db))
+    conn.executescript(
+        """
+        PRAGMA foreign_keys = ON;
+        CREATE TABLE im_user_settings (
+            user_id INTEGER PRIMARY KEY,
+            allow_stranger_dm INTEGER NOT NULL DEFAULT 1,
+            allow_stranger_group_invite INTEGER NOT NULL DEFAULT 1,
+            updated_at TEXT NOT NULL
+        );
+        CREATE TABLE im_friendships (
+            user_low_id INTEGER NOT NULL,
+            user_high_id INTEGER NOT NULL,
+            created_at TEXT NOT NULL,
+            PRIMARY KEY (user_low_id, user_high_id),
+            CHECK (user_low_id < user_high_id)
+        );
+        CREATE TABLE im_friend_requests (
+            id TEXT PRIMARY KEY,
+            from_user_id INTEGER NOT NULL,
+            to_user_id INTEGER NOT NULL,
+            note TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL DEFAULT 'pending',
+            created_at TEXT NOT NULL,
+            handled_at TEXT
+        );
+        CREATE TABLE im_conversations (
+            id TEXT PRIMARY KEY,
+            type TEXT NOT NULL,
+            name TEXT NOT NULL DEFAULT '',
+            owner_id INTEGER,
+            dm_pair_key TEXT UNIQUE,
+            library_id TEXT UNIQUE,
+            archived INTEGER NOT NULL DEFAULT 0,
+            last_seq INTEGER NOT NULL DEFAULT 0,
+            last_message_at TEXT,
+            last_message_preview TEXT NOT NULL DEFAULT '',
+            last_sender_id INTEGER,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        CREATE TABLE im_members (
+            conversation_id TEXT NOT NULL REFERENCES im_conversations(id) ON DELETE CASCADE,
+            user_id INTEGER NOT NULL,
+            role TEXT NOT NULL DEFAULT 'member',
+            last_read_seq INTEGER NOT NULL DEFAULT 0,
+            last_mention_seq INTEGER NOT NULL DEFAULT 0,
+            joined_at TEXT NOT NULL,
+            PRIMARY KEY (conversation_id, user_id)
+        );
+        CREATE TABLE im_messages (
+            id TEXT PRIMARY KEY,
+            conversation_id TEXT NOT NULL REFERENCES im_conversations(id) ON DELETE CASCADE,
+            seq INTEGER NOT NULL,
+            sender_id INTEGER NOT NULL,
+            msg_type TEXT NOT NULL,
+            content TEXT NOT NULL DEFAULT '',
+            payload_json TEXT NOT NULL DEFAULT '{}',
+            attachment_id TEXT,
+            reply_to_id TEXT,
+            mention_user_ids_json TEXT NOT NULL DEFAULT '[]',
+            mention_all INTEGER NOT NULL DEFAULT 0,
+            is_recalled INTEGER NOT NULL DEFAULT 0,
+            recalled_at TEXT,
+            recalled_by INTEGER,
+            client_msg_id TEXT,
+            created_at TEXT NOT NULL
+        );
+        CREATE TABLE im_attachments (
+            id TEXT PRIMARY KEY,
+            conversation_id TEXT NOT NULL REFERENCES im_conversations(id) ON DELETE CASCADE,
+            uploader_id INTEGER NOT NULL,
+            kind TEXT NOT NULL,
+            filename TEXT NOT NULL,
+            mime_type TEXT NOT NULL,
+            size_bytes INTEGER NOT NULL,
+            rel_path TEXT NOT NULL,
+            message_id TEXT,
+            created_at TEXT NOT NULL
+        );
+
+        -- 设置 / 好友 / 申请
+        INSERT INTO im_user_settings VALUES
+            (1, 0, 0, '2026-12-14T00:00:00Z'),
+            (2, 1, 1, '2026-12-14T00:00:00Z');
+        INSERT INTO im_friendships VALUES
+            (1, 2, '2026-12-14T00:00:00Z'),
+            (2, 3, '2026-12-14T00:00:00Z');
+        INSERT INTO im_friend_requests VALUES
+            ('fr1', 1, 3, 'hi', 'pending', '2026-12-14T00:00:00Z', NULL),
+            ('fr2', 4, 1, 'yo', 'pending', '2026-12-14T00:00:00Z', NULL),
+            ('fr3', 3, 4, 'keep', 'pending', '2026-12-14T00:00:00Z', NULL);
+
+        -- 1) Alice 拥有的 library_group (Bob 也在其中) → 归档保留给 Bob
+        INSERT INTO im_conversations (id, type, name, owner_id, library_id, archived, last_seq, created_at, updated_at)
+            VALUES ('conv_lib1', 'library_group', 'Alice共享库', 1, 'lib_1', 0, 1, '2026-12-14T00:00:00Z', '2026-12-14T00:00:00Z');
+        INSERT INTO im_members VALUES
+            ('conv_lib1', 1, 'owner', 1, 0, '2026-12-14T00:00:00Z'),
+            ('conv_lib1', 2, 'member', 0, 0, '2026-12-14T00:01:00Z');
+
+        -- 2) Alice 与 Bob 的 DM → 归档并保留 Bob 的历史消息与成员行
+        INSERT INTO im_conversations (id, type, name, dm_pair_key, archived, last_seq, created_at, updated_at)
+            VALUES ('conv_dm12', 'dm', '', '1:2', 0, 1, '2026-12-14T00:00:00Z', '2026-12-14T00:00:00Z');
+        INSERT INTO im_members VALUES
+            ('conv_dm12', 1, 'member', 1, 0, '2026-12-14T00:00:00Z'),
+            ('conv_dm12', 2, 'member', 0, 0, '2026-12-14T00:00:00Z');
+        INSERT INTO im_messages (id, conversation_id, seq, sender_id, msg_type, content, created_at)
+            VALUES ('msg_dm1', 'conv_dm12', 1, 1, 'text', 'hello bob', '2026-12-14T00:00:00Z');
+
+        -- 3) Alice 为群主的自建群：Carol 与 Bob 同 joined_at，按 (joined_at ASC, user_id ASC) 应转让给 Bob(2)
+        INSERT INTO im_conversations (id, type, name, owner_id, archived, last_seq, created_at, updated_at)
+            VALUES ('conv_grp_keep', 'group', '学习群', 1, 0, 1, '2026-12-14T00:00:00Z', '2026-12-14T00:00:00Z');
+        INSERT INTO im_members VALUES
+            ('conv_grp_keep', 1, 'owner', 1, 0, '2026-12-14T00:00:00Z'),
+            ('conv_grp_keep', 3, 'member', 0, 0, '2026-12-14T00:05:00Z'),
+            ('conv_grp_keep', 2, 'member', 0, 0, '2026-12-14T00:05:00Z'),
+            ('conv_grp_keep', 4, 'member', 0, 0, '2026-12-14T00:06:00Z');
+        INSERT INTO im_messages (id, conversation_id, seq, sender_id, msg_type, content, attachment_id, created_at)
+            VALUES ('msg_keep1', 'conv_grp_keep', 1, 1, 'file', '', 'att_bound', '2026-12-14T00:00:00Z');
+        INSERT INTO im_attachments VALUES
+            ('att_bound', 'conv_grp_keep', 1, 'file', 'note.txt', 'text/plain', 3, 'conv_grp_keep/att_bound.txt', 'msg_keep1', '2026-12-14T00:00:00Z'),
+            ('att_orphan', 'conv_grp_keep', 1, 'file', 'tmp.txt', 'text/plain', 3, 'conv_grp_keep/att_orphan.txt', NULL, '2026-12-14T00:00:00Z');
+
+        -- 4) Alice 独居的自建群 → 删号后 0 成员，整群消息/附件与磁盘目录彻底清理
+        INSERT INTO im_conversations (id, type, name, owner_id, archived, last_seq, created_at, updated_at)
+            VALUES ('conv_grp_solo', 'group', '单人群', 1, 0, 1, '2026-12-14T00:00:00Z', '2026-12-14T00:00:00Z');
+        INSERT INTO im_members VALUES
+            ('conv_grp_solo', 1, 'owner', 1, 0, '2026-12-14T00:00:00Z');
+        INSERT INTO im_messages (id, conversation_id, seq, sender_id, msg_type, content, attachment_id, created_at)
+            VALUES ('msg_solo1', 'conv_grp_solo', 1, 1, 'file', '', 'att_solo', '2026-12-14T00:00:00Z');
+        INSERT INTO im_attachments VALUES
+            ('att_solo', 'conv_grp_solo', 1, 'file', 'solo.txt', 'text/plain', 4, 'conv_grp_solo/att_solo.txt', 'msg_solo1', '2026-12-14T00:00:00Z');
+        """
+    )
+    conn.commit()
+    conn.close()
+
+    # 造磁盘附件文件
+    (im_files / "conv_grp_keep").mkdir(parents=True, exist_ok=True)
+    bound_file = im_files / "conv_grp_keep" / "att_bound.txt"
+    orphan_file = im_files / "conv_grp_keep" / "att_orphan.txt"
+    bound_file.write_text("bnd", encoding="utf-8")
+    orphan_file.write_text("orp", encoding="utf-8")
+
+    (im_files / "conv_grp_solo").mkdir(parents=True, exist_ok=True)
+    solo_file = im_files / "conv_grp_solo" / "att_solo.txt"
+    solo_file.write_text("solo", encoding="utf-8")
+
+    # 删除 Alice (uid=1)
+    r = client.delete("/api/v1/admin/users/1", headers=headers)
+    assert r.status_code == 200, r.text
+
+    conn = sqlite3.connect(str(im_db))
+    conn.row_factory = sqlite3.Row
+    try:
+        # 1. 设置/好友/申请清理且不影响他人
+        assert conn.execute("SELECT COUNT(*) FROM im_user_settings WHERE user_id = 1").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM im_user_settings WHERE user_id = 2").fetchone()[0] == 1
+        assert conn.execute("SELECT COUNT(*) FROM im_friendships WHERE user_low_id = 1 OR user_high_id = 1").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM im_friendships WHERE user_low_id = 2 AND user_high_id = 3").fetchone()[0] == 1
+        assert [r[0] for r in conn.execute("SELECT id FROM im_friend_requests").fetchall()] == ["fr3"]
+
+        # 2. library_group 已归档，Bob 保留
+        lib_conv = conn.execute("SELECT archived FROM im_conversations WHERE id = 'conv_lib1'").fetchone()
+        assert lib_conv["archived"] == 1
+        assert [r[0] for r in conn.execute("SELECT user_id FROM im_members WHERE conversation_id = 'conv_lib1'")] == [2]
+
+        # 3. DM 已归档且保留 Bob 成员行与历史消息
+        dm_conv = conn.execute("SELECT archived FROM im_conversations WHERE id = 'conv_dm12'").fetchone()
+        assert dm_conv["archived"] == 1
+        assert [r[0] for r in conn.execute("SELECT user_id FROM im_members WHERE conversation_id = 'conv_dm12'")] == [2]
+        assert conn.execute("SELECT COUNT(*) FROM im_messages WHERE conversation_id = 'conv_dm12'").fetchone()[0] == 1
+
+        # 4. 自建群确定性转让给 Bob (uid=2)，Alice 移除，孤儿附件删除、已绑定附件保留
+        grp = conn.execute("SELECT owner_id, archived FROM im_conversations WHERE id = 'conv_grp_keep'").fetchone()
+        assert grp["owner_id"] == 2 and grp["archived"] == 0
+        bob_role = conn.execute(
+            "SELECT role FROM im_members WHERE conversation_id = 'conv_grp_keep' AND user_id = 2"
+        ).fetchone()["role"]
+        assert bob_role == "owner"
+        assert conn.execute(
+            "SELECT COUNT(*) FROM im_members WHERE conversation_id = 'conv_grp_keep' AND user_id = 1"
+        ).fetchone()[0] == 0
+        assert [r[0] for r in conn.execute("SELECT id FROM im_attachments WHERE conversation_id = 'conv_grp_keep'")] == ["att_bound"]
+
+        # 5. 0 成员群彻底清理
+        assert conn.execute("SELECT COUNT(*) FROM im_conversations WHERE id = 'conv_grp_solo'").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM im_messages WHERE conversation_id = 'conv_grp_solo'").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM im_attachments WHERE conversation_id = 'conv_grp_solo'").fetchone()[0] == 0
+    finally:
+        conn.close()
+
+    # 6. 磁盘文件：孤儿文件与 0 成员群目录已清，已绑定文件保留
+    assert not orphan_file.exists()
+    assert bound_file.exists()
+    assert not (im_files / "conv_grp_solo").exists()
+
+
+def test_purge_im_user_missing_db_and_path_traversal_guard(tmp_path, monkeypatch):
+    """im.db 缺失时安全跳过；恶意 conv_id（`.` / `../` / 含分隔符）与越界 rel_path 绝不能破坏 files 根或 im.db。"""
+    from app.core.db import purge_im_user
+
+    # 1. im.db 不存在时安全 no-op（不建文件不抛错）
+    missing_im_dir = tmp_path / "missing_im"
+    monkeypatch.setattr(settings, "im_dir", str(missing_im_dir))
+    purge_im_user(1)
+    assert not missing_im_dir.exists()
+
+    # 2. 构造含恶意 conv_id 与越界 rel_path 的 im.db
+    im_root = tmp_path / "guarded_im"
+    im_files = im_root / "files"
+    safe_keep_dir = im_files / "conv_safe"
+    safe_keep_dir.mkdir(parents=True, exist_ok=True)
+    safe_keep_file = safe_keep_dir / "keep.txt"
+    safe_keep_file.write_text("must survive", encoding="utf-8")
+
+    im_db = im_root / "im.db"
+    conn = sqlite3.connect(str(im_db))
+    conn.executescript(
+        """
+        CREATE TABLE im_conversations (
+            id TEXT PRIMARY KEY,
+            type TEXT NOT NULL,
+            name TEXT NOT NULL DEFAULT '',
+            owner_id INTEGER,
+            dm_pair_key TEXT UNIQUE,
+            library_id TEXT UNIQUE,
+            archived INTEGER NOT NULL DEFAULT 0,
+            last_seq INTEGER NOT NULL DEFAULT 0,
+            last_message_at TEXT,
+            last_message_preview TEXT NOT NULL DEFAULT '',
+            last_sender_id INTEGER,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        CREATE TABLE im_members (
+            conversation_id TEXT NOT NULL,
+            user_id INTEGER NOT NULL,
+            role TEXT NOT NULL DEFAULT 'member',
+            last_read_seq INTEGER NOT NULL DEFAULT 0,
+            last_mention_seq INTEGER NOT NULL DEFAULT 0,
+            joined_at TEXT NOT NULL,
+            PRIMARY KEY (conversation_id, user_id)
+        );
+        CREATE TABLE im_messages (
+            id TEXT PRIMARY KEY,
+            conversation_id TEXT NOT NULL
+        );
+        CREATE TABLE im_attachments (
+            id TEXT PRIMARY KEY,
+            conversation_id TEXT NOT NULL,
+            uploader_id INTEGER NOT NULL,
+            rel_path TEXT NOT NULL,
+            message_id TEXT
+        );
+        -- 恶意 conv_id（0 成员后会进入 rmtree 候选）
+        INSERT INTO im_conversations (id, type, name, owner_id, created_at, updated_at) VALUES
+            ('.', 'group', 'dot', 1, '2026-12-14T00:00:00Z', '2026-12-14T00:00:00Z'),
+            ('..', 'group', 'dotdot', 1, '2026-12-14T00:00:00Z', '2026-12-14T00:00:00Z'),
+            ('../escaped', 'group', 'esc', 1, '2026-12-14T00:00:00Z', '2026-12-14T00:00:00Z'),
+            ('conv_safe', 'group', 'safe', 2, '2026-12-14T00:00:00Z', '2026-12-14T00:00:00Z');
+        INSERT INTO im_members VALUES
+            ('.', 1, 'owner', 0, 0, '2026-12-14T00:00:00Z'),
+            ('..', 1, 'owner', 0, 0, '2026-12-14T00:00:00Z'),
+            ('../escaped', 1, 'owner', 0, 0, '2026-12-14T00:00:00Z'),
+            ('conv_safe', 2, 'owner', 0, 0, '2026-12-14T00:00:00Z');
+        -- 恶意孤儿附件 rel_path 试图删 im.db 或 files 根
+        INSERT INTO im_attachments VALUES
+            ('a1', 'conv_safe', 1, '../im.db', NULL),
+            ('a2', 'conv_safe', 1, '.', NULL);
+        """
+    )
+    conn.commit()
+    conn.close()
+
+    monkeypatch.setattr(settings, "im_dir", str(im_root))
+    purge_im_user(1)
+
+    # files 根目录、im.db 以及他人会话文件必须完好无损
+    assert im_db.exists()
+    assert im_files.exists()
+    assert safe_keep_file.exists()

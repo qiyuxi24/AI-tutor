@@ -35,6 +35,8 @@ class Settings:
     # 用户画像与头像（主系统 core/profile/store.py::default_data_dir）：
     # 头像落 <profiles_dir>/avatars/{uid}.png，删号必须一并清（avatar_store.AVATAR_DIRNAME）
     profiles_dir: str = str(_PROJECT_ROOT / "data" / "profiles")
+    # 即时通讯独立域根（= storage.im_dir：im.db + files/），删号由 purge_im_user 清理
+    im_dir: str = str(_PROJECT_ROOT / "data" / "im")
 
     # 运维后台独立密钥：与主系统 SECRET_KEY 分开，两边 token 互不通用
     secret_key: str = DEFAULT_ADMIN_SECRET
@@ -55,6 +57,7 @@ class Settings:
             records_dir=os.getenv("ADMIN_RECORDS_DIR", cls.records_dir),
             conversations_db=os.getenv("ADMIN_CONVERSATIONS_DB", cls.conversations_db),
             profiles_dir=os.getenv("ADMIN_PROFILES_DIR", cls.profiles_dir),
+            im_dir=os.getenv("ADMIN_IM_DIR", cls.im_dir),
             secret_key=os.getenv("ADMIN_SECRET_KEY", cls.secret_key),
             algorithm=os.getenv("ADMIN_JWT_ALGORITHM", "HS256"),
             access_token_expire_minutes=int(
