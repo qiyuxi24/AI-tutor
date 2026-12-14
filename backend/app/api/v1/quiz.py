@@ -24,9 +24,9 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import Response
 from typing import List, Literal, Optional
 
-from app.core.auth import get_current_user
 from app.core.error_codes import ErrorCode, log_error
 from app.core.knowledge_graph import KnowledgeGraph
+from app.core.library_access import LibraryContext, require_library_access, unwrap_library_ctx
 from app.core.quiz import planning
 from app.core.quiz.blueprint import allocate
 from app.core.quiz.budget import compute_budget
@@ -47,7 +47,8 @@ router = APIRouter()
 
 def _touch_graph(user_id: int, *, node_id: str, section_id: str,
                  question_id: int, subject: str = "",
-                 correct: Optional[bool] = None) -> dict:
+                 correct: Optional[bool] = None,
+                 library_id: Optional[str] = None) -> dict:
     """
     判分后回写掌握度；`correct=None` 时只**读**当前值、不写（幂等重复提交用）。
 
@@ -73,7 +74,7 @@ def _touch_graph(user_id: int, *, node_id: str, section_id: str,
     out: dict = {}
     kg = None
     try:
-        kg = KnowledgeGraph(user_id=user_id)
+        kg = (KnowledgeGraph(user_id=user_id, library_id=library_id) if library_id is not None else KnowledgeGraph(user_id=user_id))
         resolved = resolve_node_id(kg, node_id, subject)
         if not resolved:
             return out
@@ -135,7 +136,7 @@ def _planned_by_cover_key(bp, cands, count: int) -> dict[str, int]:
 
 @router.post("/quiz/plan/preview")
 async def preview_plan(req: PlanPreviewRequest,
-                       user_id: int = Depends(get_current_user)):
+                       user_id: LibraryContext = Depends(require_library_access("read"))):
     """题量预览：**纯计算，不落库、不调 LLM、不发通知**。
 
     前端「自动」模式一打开出题页就打一次，用来回答"为什么是 N 道"：
@@ -158,11 +159,15 @@ async def preview_plan(req: PlanPreviewRequest,
           "slot_preview": [Slot.dict(), ...]   # 无规格时为空
         }
     """
+    ctx = unwrap_library_ctx(user_id)
     plan = list(req.question_plan or [])
     # 一次读出候选考点 + 预算 + 蓝图。`graph_node_id` 是否属于当前用户由
     # `planning.load_candidates` 内部经 `kg.get_node()`（带 user_id 护栏）判定。
     bp, budget, cands = planning.plan_for_node(
-        user_id=user_id, graph_node_id=req.graph_node_id, plan=plan or None,
+        user_id=ctx.owner_id,
+        graph_node_id=req.graph_node_id,
+        plan=plan or None,
+        library_id=ctx.library_id,
     )
     anchored = cands is not None
     if budget is None:
@@ -234,7 +239,7 @@ def _plan_verdict(bp, questions: list[dict], plan: list) -> dict:
 
 @router.post("/quiz/generate")
 async def create_quiz(req: QuizGenerateRequest,
-                      user_id: int = Depends(get_current_user)):
+                      user_id: LibraryContext = Depends(require_library_access("write"))):
     """
     生成一份测验。
 
@@ -269,6 +274,8 @@ async def create_quiz(req: QuizGenerateRequest,
           "plan_shortfall": int          # 蓝图层面的承载缺口
         }
     """
+    ctx = unwrap_library_ctx(user_id)
+    user_id = ctx.owner_id
     plan = req.effective_plan
     bp = None
     if plan:
@@ -278,6 +285,7 @@ async def create_quiz(req: QuizGenerateRequest,
             plan=plan, difficulty=req.difficulty,
             # 「补齐缺失」：只摊到上次没铺到的考点上，不重出整卷
             only_cover_keys=req.missing_cover_keys or None,
+            library_id=ctx.library_id,
         )
         if bp is None:
             # 无锚点（没传 graph_node_id / 该节点不属于本用户）：题型与分值规格照样要遵守，
@@ -296,6 +304,8 @@ async def create_quiz(req: QuizGenerateRequest,
     )
     if bp is not None:
         kwargs["blueprint"] = bp
+    if ctx.library_id is not None:
+        kwargs["library_id"] = ctx.library_id
     try:
         result = await generate_quiz(**kwargs)
     except ValueError as e:
@@ -329,20 +339,27 @@ async def create_quiz(req: QuizGenerateRequest,
     # `chat_grade.resolve_node_id` 两路都命中不了 → 判分不回写、答对也不涨掌握度。
     source_docs: list[dict] = []
     if req.graph_node_id:
-        for q in result["questions"]:
-            q["knowledge_point"] = req.graph_node_id
-        # 题目血统：这份题依据的是该节点名下的哪几份**文件**。
-        # 直接复用 chat_quiz 的实现（同一份口径：节点 sources），别在这里再写一遍。
-        # 读不到（老节点无溯源 / 图谱写坏）→ 空列表，不影响入库。
+        # 校验 graph_node_id 确实属于当前库（fail-closed：有 library_id 时必须查到才算有效锚点）
+        anchor_valid = ctx.library_id is None
         try:
-            kg = KnowledgeGraph(user_id=user_id)
+            kg = (
+                KnowledgeGraph(user_id=user_id, library_id=ctx.library_id)
+                if ctx.library_id is not None
+                else KnowledgeGraph(user_id=user_id)
+            )
             try:
-                from app.core.quiz.chat_quiz import _source_docs_for
-                source_docs = _source_docs_for(kg, req.graph_node_id, "")
+                if ctx.library_id is not None:
+                    anchor_valid = kg.get_node(req.graph_node_id) is not None
+                if anchor_valid:
+                    from app.core.quiz.chat_quiz import _source_docs_for
+                    source_docs = _source_docs_for(kg, req.graph_node_id, "")
             finally:
                 kg.close()
         except Exception as e:                  # noqa: BLE001 —— 血统是附加信息
             logger.warning(f"出题取来源文件失败（忽略）: {e}")
+        if anchor_valid:
+            for q in result["questions"]:
+                q["knowledge_point"] = req.graph_node_id
     elif bp is not None:
         # 有规格但没图谱锚点：**保留**模型填的知识点名（清空等于把已有的弱关联也砍掉），
         # 但要留一条日志 —— 这些题的判分回写不了掌握度，排查时要能立刻看到。
@@ -355,6 +372,7 @@ async def create_quiz(req: QuizGenerateRequest,
         node_id=req.node_id,
         difficulty=req.difficulty,
         source_docs=source_docs,
+        library_id=ctx.library_id or "",
     )
     resp = {
         "status": "ok",
@@ -382,20 +400,22 @@ async def list_questions(
     subject: str = Query("", description="按主题筛选"),
     limit: int = Query(50, ge=1, le=100),
     offset: int = Query(0, ge=0),
-    user_id: int = Depends(get_current_user),
+    user_id: LibraryContext = Depends(require_library_access("read")),
 ):
     """列出题库中的题目"""
-    store = quiz_manager._get_store(user_id)
-    questions = store.list_questions(subject, limit, offset)
+    ctx = unwrap_library_ctx(user_id)
+    store = quiz_manager._get_store(ctx.owner_id)
+    questions = store.list_questions(subject, limit, offset, library_id=ctx.library_id)
     return {"questions": questions}
 
 
 @router.get("/quiz/questions/{question_id}")
 async def get_question(question_id: int,
-                       user_id: int = Depends(get_current_user)):
+                       user_id: LibraryContext = Depends(require_library_access("read"))):
     """获取单题详情"""
-    store = quiz_manager._get_store(user_id)
-    q = store.get_question(question_id)
+    ctx = unwrap_library_ctx(user_id)
+    store = quiz_manager._get_store(ctx.owner_id)
+    q = store.get_question(question_id, library_id=ctx.library_id)
     if not q:
         raise HTTPException(status_code=404, detail=ErrorCode.user_message(ErrorCode.QUIZ_NOT_FOUND))
     return q
@@ -404,9 +424,9 @@ async def get_question(question_id: int,
 @router.post("/quiz/{question_id}/grade")
 async def grade(question_id: int,
                 user_answer: str = Query(..., min_length=1, description="用户作答"),
-                user_id: int = Depends(get_current_user)):
+                user_id: LibraryContext = Depends(require_library_access("study"))):
     """
-    对库中已保存的题目判分。
+    对库中已保存的题目判分（仅所有者可调用；非所有者在依赖层被 403 [E-LIB-004] 拦截）。
 
     user_answer 通过 query 传入。客观题规则判分，简答题 LLM 判分。
     判分结果写入 attempts 表；题目关联了图谱节点时**顺带回写掌握度**
@@ -422,8 +442,10 @@ async def grade(question_id: int,
          "node_id": str, "mastery": int, "mastery_note": str,   # 仅关联图谱时
          "idempotent": true}                                    # 仅重复提交时
     """
+    ctx = unwrap_library_ctx(user_id)
+    user_id = ctx.owner_id
     store = quiz_manager._get_store(user_id)
-    q = store.get_question(question_id)
+    q = store.get_question(question_id, library_id=ctx.library_id)
     if not q:
         raise HTTPException(status_code=404, detail=ErrorCode.user_message(ErrorCode.QUIZ_NOT_FOUND))
 
@@ -445,7 +467,8 @@ async def grade(question_id: int,
             # 只读当前值回报，**不再回写**（幂等的意义就是"这次什么都没发生"）
             resp.update(_touch_graph(
                 user_id, node_id=node_id, section_id=q.get("section_id") or "",
-                question_id=question_id, subject=q.get("subject") or ""))
+                question_id=question_id, subject=q.get("subject") or "",
+                library_id=ctx.library_id))
         return resp
 
     req = QuizGradeRequest(
@@ -485,7 +508,7 @@ async def grade(question_id: int,
         resp.update(_touch_graph(
             user_id, node_id=node_id, section_id=q.get("section_id") or "",
             question_id=question_id, subject=q.get("subject") or "",
-            correct=result["correct"]))
+            correct=result["correct"], library_id=ctx.library_id))
     return resp
 
 
@@ -493,7 +516,7 @@ async def grade(question_id: int,
 async def list_batches(
     limit: int = Query(50, ge=1, le=200),
     offset: int = Query(0, ge=0),
-    user_id: int = Depends(get_current_user),
+    user_id: LibraryContext = Depends(require_library_access("read")),
 ):
     """
     列出出题历史（题集），最新出的在前。
@@ -503,21 +526,23 @@ async def list_batches(
         {"batches": [{"batch_id","subject","question_count","created_at",...}],
          "total": int}
     """
-    store = quiz_manager._get_store(user_id)
+    ctx = unwrap_library_ctx(user_id)
+    store = quiz_manager._get_store(ctx.owner_id)
     return {
-        "batches": store.list_batches(limit=limit, offset=offset),
-        "total": store.count_batches(),
+        "batches": store.list_batches(limit=limit, offset=offset, library_id=ctx.library_id),
+        "total": store.count_batches(library_id=ctx.library_id),
     }
 
 
 @router.get("/quiz/batches/{batch_id}/questions")
 async def get_batch_questions(
     batch_id: str,
-    user_id: int = Depends(get_current_user),
+    user_id: LibraryContext = Depends(require_library_access("read")),
 ):
     """取某次出题（题集）的全部题目，供历史记录回看 / 判分 / 导出。找不到 → 404。"""
-    store = quiz_manager._get_store(user_id)
-    questions = store.list_by_batch(batch_id)
+    ctx = unwrap_library_ctx(user_id)
+    store = quiz_manager._get_store(ctx.owner_id)
+    questions = store.list_by_batch(batch_id, library_id=ctx.library_id)
     if not questions:
         raise HTTPException(status_code=404,
                             detail=ErrorCode.user_message(ErrorCode.QUIZ_NOT_FOUND))
@@ -525,10 +550,11 @@ async def get_batch_questions(
 
 
 @router.get("/quiz/stats")
-async def quiz_stats(user_id: int = Depends(get_current_user)):
+async def quiz_stats(user_id: LibraryContext = Depends(require_library_access("read"))):
     """题库统计"""
-    store = quiz_manager._get_store(user_id)
-    return store.stats()
+    ctx = unwrap_library_ctx(user_id)
+    store = quiz_manager._get_store(ctx.owner_id)
+    return store.stats(library_id=ctx.library_id)
 
 
 @router.get("/quiz/export")
@@ -539,7 +565,7 @@ async def export_quiz(
     ids: str = Query("", description="指定题目 id（逗号分隔），优先于 subject"),
     limit: int = Query(100, ge=1, le=500, description="最多导出题目数"),
     with_answer: bool = Query(True, description="是否包含答案与解析（false=学生卷）"),
-    user_id: int = Depends(get_current_user),
+    user_id: LibraryContext = Depends(require_library_access("read")),
 ):
     """
     导出试卷为 Word / PDF / Markdown / Anki 卡片，直接浏览器下载。
@@ -549,7 +575,8 @@ async def export_quiz(
     - with_answer=false 可导出不带答案的「学生卷」
     - format=tsv 导出 Anki 卡片：**始终包含答案**（卡片无答案即无复习价值）
     """
-    store = quiz_manager._get_store(user_id)
+    ctx = unwrap_library_ctx(user_id)
+    store = quiz_manager._get_store(ctx.owner_id)
 
     questions: list[dict] = []
     if ids.strip():
@@ -557,12 +584,14 @@ async def export_quiz(
             raw = raw.strip()
             if not raw.lstrip("-").isdigit():
                 continue
-            q = store.get_question(int(raw))
+            q = store.get_question(int(raw), library_id=ctx.library_id)
             if q:
                 questions.append(q)
     else:
         # 题库按 id DESC 返回（最新在前）→ 反转为出题先后顺序
-        questions = list(reversed(store.list_questions(subject, limit, 0)))
+        questions = list(reversed(store.list_questions(
+            subject, limit, 0, library_id=ctx.library_id
+        )))
 
     if not questions:
         raise HTTPException(status_code=404, detail="没有可导出的题目")

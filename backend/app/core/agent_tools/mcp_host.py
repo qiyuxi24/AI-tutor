@@ -78,7 +78,10 @@ def _schedule_search_archive(text: str, kg) -> None:
 
     为什么在这里：搜索只返回标题/链接/摘要，**没有正文** —— 不存档就等于"搜了没留下东西"。
     存档不依赖模型是否再调 `fetch_webpage`；实现见 `web_archive.py`（失败静默、不阻塞本轮回答）。
+    他人库只读对话（`kg.read_only=True`）禁止存档，防止污染原作者图谱。
     """
+    if kg is None or getattr(kg, "read_only", False):
+        return
     from . import web_archive
 
     try:

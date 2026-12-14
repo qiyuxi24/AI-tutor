@@ -80,7 +80,8 @@ async def submit(user_id: int, links: list[str], *, parent_id: Optional[int] = N
                  transcript_source: str = "auto", asr_model: Optional[str] = None,
                  slides: bool = False, expand: bool = True,
                  languages: tuple = video_import.DEFAULT_SUBTITLE_LANGS,
-                 lecture_level: str = "lecture") -> dict:
+                 lecture_level: str = "lecture",
+                 library_id: Optional[str] = None) -> dict:
     """把一批链接（含合集展开）入队，立即返回；真正的取词在 worker 里跑。
 
     `expand=True` 时逐个链接问 B 站"这里面有几集"——网络调用放进线程池，
@@ -129,7 +130,7 @@ async def submit(user_id: int, links: list[str], *, parent_id: Optional[int] = N
         user_id, items,
         transcript_source=transcript_source, asr_model=asr_model or "",
         slides=slides, parent_id=parent_id, title=title,
-        lecture_level=lecture_level,
+        lecture_level=lecture_level, library_id=library_id,
     )
     ensure_worker(user_id)
     logger.info("课程导入入队 user=%s task=%s items=%s 合集=%s 档位=%s",
@@ -250,12 +251,18 @@ async def _process_item(user_id: int, task: dict, item: dict, index: int,
                 text = built["text"]
 
         filename = _lecture_filename(item)
+        task_lib_id = (task.get("library_id") or "").strip() or None
+        # 若所属库在下载途中被删除（delete_library_docs 已移除任务），中止落盘不留孤儿文件
+        if store.get_import_task(task["id"]) is None:
+            if asset_key:
+                shutil.rmtree(kb_manager.slides_dir(user_id, asset_key), ignore_errors=True)
+            raise RuntimeError("导入任务已取消或所属知识库已删除")
         parent = _item_folder(user_id, task, item, meta)
         try:
             node_id = await kb_manager.upload_and_index(
                 user_id=user_id, filename=filename,
                 content=text.encode("utf-8"), parent_id=parent,
-                asset_key=asset_key,
+                asset_key=asset_key, library_id=task_lib_id,
             )
         except BaseException:
             if asset_key:  # 入库失败就把截图一起删掉，不留孤儿字节
@@ -303,9 +310,10 @@ def _item_folder(user_id: int, task: dict, item: dict, meta: dict) -> Optional[i
     那时建目录会得到一屏 `BV1xx` 目录。
     """
     shelf = task.get("parent_id")
+    task_lib_id = (task.get("library_id") or "").strip() or None
     if shelf is None:
         try:
-            shelf = kb_manager.ensure_folder(user_id, [VIDEO_SHELF])
+            shelf = kb_manager.ensure_folder(user_id, [VIDEO_SHELF], library_id=task_lib_id)
         except ValueError as e:      # 书架被删/父目录异常：退回根目录，别让导入失败
             logger.warning("视频课程书架创建失败，导入到根目录：%s", e)
             return None
@@ -316,11 +324,11 @@ def _item_folder(user_id: int, task: dict, item: dict, meta: dict) -> Optional[i
         base = shelf
         if collection:
             base = kb_manager.ensure_child(
-                user_id, shelf, _folder_name(collection, "课程合集"))
+                user_id, shelf, _folder_name(collection, "课程合集"), library_id=task_lib_id)
         name = _folder_name(title, "lecture")
         if collection:
             name = f"{int(item.get('folder_seq') or 0) + 1:02d} {name}"
-        return kb_manager.ensure_child(user_id, base, name)
+        return kb_manager.ensure_child(user_id, base, name, library_id=task_lib_id)
     except ValueError as e:
         logger.warning("分集文件夹创建失败，落到上级目录：%s", e)
         return shelf
@@ -421,14 +429,14 @@ def _progress(user_id: int, store, task_id: str, item: dict, index: int, total: 
 
 # ── 队列操作（API 层直接调）─────────────────────────────────────
 
-def list_tasks(user_id: int, limit: int = 20) -> list[dict]:
+def list_tasks(user_id: int, limit: int = 20, library_id: Optional[str] = None) -> list[dict]:
     """队列快照：任务 + 分集 + 每任务的耗时/剩余估计。
 
     前端**只认这一份**（不再有"本地任务卡 + 队列"两套状态）：导入页拉它渲染，
     SSE 只用来即时刷新，断线/刷新后照样能还原现场。
     """
     store = kb_manager.store(user_id)
-    tasks = store.list_import_tasks(user_id, limit)
+    tasks = store.list_import_tasks(user_id, limit, library_id=library_id)
     for task in tasks:
         task.update(store.import_task_progress(task["id"]))
     return tasks

@@ -37,6 +37,7 @@ const items = [
   { id: 'chat', title: '对话', icon: 'chat' },
   { id: 'graph', title: '知识图谱', icon: 'graph' },
   { id: 'kb', title: '知识库', icon: 'database' },
+  { id: 'plaza', title: '广场', icon: 'compass' },
   { id: 'lecture', title: '视频导入', icon: 'film' },
   { id: 'quiz', title: '出题', icon: 'quiz' },
 ]

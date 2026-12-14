@@ -3,6 +3,7 @@ package com.example.myapplication.ui.shell
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.ChatBubbleOutline
 import androidx.compose.material.icons.outlined.EditNote
+import androidx.compose.material.icons.outlined.Explore
 import androidx.compose.material.icons.outlined.Hub
 import androidx.compose.material.icons.outlined.Insights
 import androidx.compose.material.icons.outlined.PersonOutline
@@ -32,8 +33,9 @@ enum class TabDestination(
     val icon: ImageVector,
 ) {
     Chat("chat", "AI-tutor", Icons.Outlined.ChatBubbleOutline),
+    Discover("discover", "发现", Icons.Outlined.Explore),
     Progress("progress", "进度", Icons.Outlined.Insights),
-    Graph("graph", "知识图谱", Icons.Outlined.Hub),
+    Graph("graph", "图谱", Icons.Outlined.Hub),
     Quiz("quiz", "出题", Icons.Outlined.EditNote),
     Me("me", "我的", Icons.Outlined.PersonOutline);
 

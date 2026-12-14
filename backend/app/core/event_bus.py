@@ -14,6 +14,7 @@
   - quiz_ready    — 对话内出题完成 {ok, questions, node_id, subject}（后台异步）
   - kb_updated    — 知识库变更完成 {node_id, filename}（后台异步）
   - import_progress — 视频课程导入进度 {task_id, stage, index?, total?}（**瞬态**，不落库）
+  - node_lock_changed — 协作者节点编辑锁变更 {library_id, node_id, locked, ...}（**瞬态**，不落库）
   - error         — 后端错误 {code, message, module, detail}
 
 路由模式（A2-1b 起：隐式语义拆成两个**显式**函数）：
@@ -52,6 +53,7 @@ GRAPH_UPDATED = "graph_updated"
 QUIZ_READY = "quiz_ready"   # 对话内出题完成（后台异步，约 40s 后到达，见 quiz/chat_quiz.py）
 KB_UPDATED = "kb_updated"   # 知识库变更完成（后台异步：视频课程导入等分钟级任务）
 IMPORT_PROGRESS = "import_progress"  # 视频课程导入进度（瞬态：值只对"正在看的人"有意义）
+NODE_LOCK_CHANGED = "node_lock_changed"  # 协作者节点编辑锁变更（瞬态，persist=False）
 ERROR = "error"
 
 # 向后兼容：旧 "token" 事件 → text_delta

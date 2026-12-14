@@ -301,38 +301,74 @@ class RagManager:
     #  检索
     # ────────────────────────────────────────────
 
+    def _resolve_library_node_map(
+        self, user_id: int, library_ids: list[str]
+    ) -> tuple[list[str], dict[str, str]]:
+        """查指定知识库集合内的图谱节点 ID 及 `node_id -> library_id` 映射（500 条分批）。"""
+        libs = list(dict.fromkeys(str(lid).strip() for lid in (library_ids or []) if str(lid).strip()))
+        if not libs:
+            return [], {}
+        kg = self._open_kg(user_id)
+        try:
+            node_ids: list[str] = []
+            lib_map: dict[str, str] = {}
+            for i in range(0, len(libs), 500):
+                batch = libs[i:i + 500]
+                marks = ",".join("?" * len(batch))
+                rows = kg._conn.execute(
+                    f"SELECT id, library_id FROM nodes WHERE user_id = ? AND library_id IN ({marks})",
+                    (user_id, *batch),
+                ).fetchall()
+                for r in rows:
+                    nid = str(r["id"])
+                    node_ids.append(nid)
+                    lib_map[nid] = str(r["library_id"] or "")
+            return node_ids, lib_map
+        finally:
+            kg.close()
+
     async def search(self, user_id: int, query: str,
-                     top_k: int = DEFAULT_TOP_K, hops: int = 0) -> list[dict]:
+                     top_k: int = DEFAULT_TOP_K, hops: int = 0,
+                     library_ids: Optional[list[str]] = None) -> list[dict]:
         """
-        混合检索知识图谱相关片段（向量 + BM25 → RRF 融合）
+        混合检索知识图谱相关片段（向量 + BM25 → 加权融合）
 
         参数:
-            user_id: 用户 ID
-            query:   查询文本（通常是学生最新消息）
-            top_k:   返回条数（两路各先宽召回 RECALL_TOP_K 条，融合后再截到这里）
-            hops:    沿 prerequisite 边**回溯补充前置知识**的跳数（0=关闭，默认）。
-                     向量检索只能召回语义相近的节点，而前置知识常与问题语义不相似
-                     （问"动态规划"召回不到"递归"），靠图谱结构扩跳补齐。
+            user_id:     用户 ID
+            query:       查询文本（通常是学生最新消息）
+            top_k:       返回条数（两路各先宽召回 RECALL_TOP_K 条，融合后再截到这里）
+            hops:        沿 prerequisite 边**回溯补充前置知识**的跳数（0=关闭，默认）。
+            library_ids: 可选限定知识库列表（None=老兼容不限；[]=空范围直接返回空）。
 
         返回:
-            [{node_id, node_name, heading, content, score}, ...]
-
-        降级阶梯（逐级兜底，不再出现"嵌入一挂检索就全空"）：
-            1. 至少一路有候选 → 加权融合排序（alpha*余弦 + (1-alpha)*BM25 归一化分），
-               再按**各路自己的尺度**过滤 —— BM25 有词面匹配即算有效（其分数尺度与
-               余弦不可比，且索引文档越少 idf 越低），向量腿仍守余弦 MIN_SCORE。
-               不卡融合分：单腿命中时融合分只占 alpha 或 (1-alpha) 的份额，会整条误杀。
-            2. 两路都空（嵌入欠费 + 节点从未进 BM25）→ `_keyword_search` 子串兜底（KG-D5）
+            [{node_id, node_name, heading, content, score[, library_id]}, ...]
         """
         if not query.strip():
             return []
 
+        allowed_node_ids: Optional[list[str]] = None
+        allowed_set: Optional[set[str]] = None
+        node_lib_map: dict[str, str] = {}
+        if library_ids is not None:
+            if not library_ids:
+                return []
+            allowed_node_ids, node_lib_map = self._resolve_library_node_map(user_id, library_ids)
+            if not allowed_node_ids:
+                return []
+            allowed_set = set(allowed_node_ids)
+
         # ── 向量腿（宽召回）──
         embeddings = await self._embed([query])
         if embeddings:
-            vec_results = self._get_store(user_id).search(
-                user_id, embeddings[0], top_k=RECALL_TOP_K
-            )
+            vec_store = self._get_store(user_id)
+            if allowed_node_ids is not None:
+                vec_results = vec_store.search(
+                    user_id, embeddings[0], top_k=RECALL_TOP_K, node_ids=allowed_node_ids
+                )
+            else:
+                vec_results = vec_store.search(
+                    user_id, embeddings[0], top_k=RECALL_TOP_K
+                )
             for r in vec_results:  # 与 BM25 路统一融合主键
                 r["chunk_id"] = _chunk_key(r["node_id"], r.get("chunk_index", 0))
         else:
@@ -343,7 +379,11 @@ class RagManager:
             vec_results = []
 
         # ── BM25 腿（宽召回）──
-        bm25_results = self._get_sparse(user_id).search(query, top_k=RECALL_TOP_K)
+        sparse = self._get_sparse(user_id)
+        if allowed_node_ids is not None:
+            bm25_results = sparse.search(query, node_ids=allowed_node_ids, top_k=RECALL_TOP_K)
+        else:
+            bm25_results = sparse.search(query, top_k=RECALL_TOP_K)
         # 词面覆盖闸门（P1-3）：挡住"只蹭到一个 bigram"的弱匹配噪音
         if bm25_results:
             kept = [r for r in bm25_results if _passes_bm25_gate(query, r)]
@@ -363,13 +403,19 @@ class RagManager:
             results = [r for r in fused
                        if r["chunk_id"] in bm25_ids or r["chunk_id"] in vec_ok][:top_k]
         else:
-            results = self._keyword_search(user_id, query, top_k)
+            results = self._keyword_search(user_id, query, top_k, allowed_node_ids=allowed_set)
 
         if hops > 0 and results:
-            results = results + self._expand_prerequisites(user_id, results, top_k, hops)
+            results = results + self._expand_prerequisites(
+                user_id, results, top_k, hops, allowed_node_ids=allowed_set
+            )
+        if library_ids is not None:
+            for r in results:
+                r["library_id"] = node_lib_map.get(str(r.get("node_id") or ""), "")
         return results
 
-    def _keyword_search(self, user_id: int, query: str, top_k: int) -> list[dict]:
+    def _keyword_search(self, user_id: int, query: str, top_k: int,
+                        allowed_node_ids: Optional[set[str]] = None) -> list[dict]:
         """
         嵌入不可用时的**兜底通道**：按图谱节点的 name / summary 做子串匹配。
 
@@ -403,6 +449,8 @@ class RagManager:
             name_hits: list[tuple[dict, str, float]] = []
             summary_hits: list[tuple[dict, str, float]] = []
             for node in kg.nodes:
+                if allowed_node_ids is not None and node.get("id") not in allowed_node_ids:
+                    continue
                 name = str(node.get("name") or "")
                 summary = str(node.get("summary") or "")
                 if q in name.strip().lower():
@@ -430,7 +478,8 @@ class RagManager:
 
     def _expand_prerequisites(self, user_id: int, hits: list[dict],
                               top_k: int, hops: int,
-                              decay: float = 0.6) -> list[dict]:
+                              decay: float = 0.6,
+                              allowed_node_ids: Optional[set[str]] = None) -> list[dict]:
         """
         沿 prerequisite 边反向回溯 hops 跳，补出语义初检召回不到的前置知识片段。
 
@@ -444,6 +493,11 @@ class RagManager:
             parents: dict[str, list[str]] = {}
             for e in kg.edges:
                 if e.get("relation") == "prerequisite" and e.get("from_node") and e.get("to_node"):
+                    if allowed_node_ids is not None and (
+                        e["from_node"] not in allowed_node_ids
+                        or e["to_node"] not in allowed_node_ids
+                    ):
+                        continue
                     parents.setdefault(e["to_node"], []).append(e["from_node"])
 
             base_score = max((h.get("score", 0.0) for h in hits), default=0.0)
@@ -456,6 +510,8 @@ class RagManager:
                 for nid in frontier:
                     for pid in parents.get(nid, []):
                         if pid in seen:
+                            continue
+                        if allowed_node_ids is not None and pid not in allowed_node_ids:
                             continue
                         seen.add(pid)
                         node = kg.get_node(pid)
@@ -483,11 +539,33 @@ class RagManager:
     #  信息
     # ────────────────────────────────────────────
 
-    def stats(self, user_id: int) -> dict:
-        """返回某用户的索引统计（chunks=向量腿，sparse_chunks=BM25 腿）"""
+    def stats(self, user_id: int, library_id: Optional[str] = None) -> dict:
+        """返回某用户的索引统计（chunks=向量腿，sparse_chunks=BM25 腿；支持按 library_id 过滤）"""
+        if library_id is not None:
+            allowed_node_ids, _ = self._resolve_library_node_map(user_id, [library_id])
+            if not allowed_node_ids:
+                return {"chunks": 0, "sparse_chunks": 0, "library_id": library_id}
+            rag_db = self.data_dir / str(user_id) / "rag.db"
+            chunks = (
+                self._get_store(user_id).count_for_nodes(user_id, allowed_node_ids)
+                if (user_id in self._stores or rag_db.exists())
+                else 0
+            )
+            whoosh_dir = self.data_dir / str(user_id) / "whoosh_index"
+            sparse_chunks = (
+                self._get_sparse(user_id).count_for_nodes(allowed_node_ids)
+                if (user_id in self._sparse or whoosh_dir.exists())
+                else 0
+            )
+            return {
+                "chunks": chunks,
+                "sparse_chunks": sparse_chunks,
+                "library_id": library_id,
+            }
         return {
             "chunks": self._get_store(user_id).count(user_id),
             "sparse_chunks": self._get_sparse(user_id).count(),
+            "library_id": None,
         }
 
 

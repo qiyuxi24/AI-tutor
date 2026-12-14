@@ -35,13 +35,21 @@ import logging
 import mimetypes
 from datetime import datetime
 from urllib.parse import quote
-from fastapi import (APIRouter, Depends, HTTPException, Query, UploadFile, File,
+from fastapi import (APIRouter, Depends, Header, HTTPException, Query, UploadFile, File,
                      Body)
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 from typing import Optional, List
 from app.core import runtime
 from app.core.auth import get_current_user
+from app.core.library_access import (
+    LibraryContext,
+    require_library_access,
+    resolve_library_access,
+    unwrap_library_ctx,
+)
+from app.core.library_store import library_store
+from app.core.rag_scope import normalize_library_id, resolve_rag_scope
 from app.core.event_bus import GRAPH_UPDATED, KB_UPDATED, notify
 from app.core.error_codes import ErrorCode
 from app.core.kb.bili import login as bili_login
@@ -52,6 +60,12 @@ from app.core.knowledge_graph import CONTENT_STATUS_FILLED, KnowledgeGraph
 
 logger = logging.getLogger("ai-tutor")
 router = APIRouter()
+
+def _open_kg(ctx: LibraryContext) -> KnowledgeGraph:
+    if ctx.library_id is not None:
+        return KnowledgeGraph(user_id=ctx.owner_id, library_id=ctx.library_id)
+    return KnowledgeGraph(user_id=ctx.owner_id)
+
 
 # 单文件上传体积上限：上传端点会把整个文件读进内存 → 必须设上限防打满内存
 # （同类限额：头像 2MB / download_resource 50MB）。扫描版 PDF 逐页 OCR 是分钟级，
@@ -134,17 +148,28 @@ class ReorderRequest(BaseModel):
     delta: int = Field(..., ge=-1, le=1, description="-1 上移 / +1 下移")
 
 
+class MoveLibraryRequest(BaseModel):
+    """将自有资料/文件夹子树移动到同一用户的目标知识库"""
+    target_library_id: str = Field(..., min_length=1, max_length=64)
+    target_parent_id: Optional[int] = Field(default=None)
+
+
 @router.get("/kb/tree")
-async def get_tree(user_id: int = Depends(get_current_user)):
-    """获取当前用户的目录树（嵌套结构，供前端渲染）"""
-    return {"tree": kb_manager.build_tree(user_id)}
+async def get_tree(user_id: LibraryContext = Depends(require_library_access("read"))):
+    """获取当前用户（或指定知识库）的目录树（嵌套结构，供前端渲染）"""
+    ctx = unwrap_library_ctx(user_id)
+    return {"tree": kb_manager.build_tree(ctx.owner_id, library_id=ctx.library_id)}
 
 
 @router.post("/kb/folder")
-async def create_folder(req: FolderCreate, user_id: int = Depends(get_current_user)):
+async def create_folder(req: FolderCreate,
+                        user_id: LibraryContext = Depends(require_library_access("write"))):
     """新建文件夹"""
+    ctx = unwrap_library_ctx(user_id)
     try:
-        folder_id = kb_manager.create_folder(user_id, req.name, req.parent_id)
+        folder_id = kb_manager.create_folder(
+            ctx.owner_id, req.name, req.parent_id, library_id=ctx.library_id
+        )
         return {"status": "ok", "folder_id": folder_id}
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
@@ -153,7 +178,7 @@ async def create_folder(req: FolderCreate, user_id: int = Depends(get_current_us
 @router.post("/kb/upload")
 async def upload_file(file: UploadFile = File(...),
                       parent_id: int | None = Query(None, description="上传到的文件夹 ID"),
-                      user_id: int = Depends(get_current_user)):
+                      user_id: LibraryContext = Depends(require_library_access("write"))):
     """
     上传文件并自动解析 + 向量化。
 
@@ -161,6 +186,7 @@ async def upload_file(file: UploadFile = File(...),
              / 图片(png,jpg等,需RapidOCR)
     parent_id 通过 query 参数传入（multipart 无法在 Body 中传整数字段）。
     """
+    ctx = unwrap_library_ctx(user_id)
     # 先按 Starlette 解析出的 size 挡一道（大文件不进内存）；读完再兜底复核
     if file.size and file.size > MAX_UPLOAD_BYTES:
         raise _UPLOAD_TOO_LARGE
@@ -172,10 +198,11 @@ async def upload_file(file: UploadFile = File(...),
 
     try:
         node_id = await kb_manager.upload_and_index(
-            user_id=user_id,
+            user_id=ctx.owner_id,
             filename=file.filename or "unnamed",
             content=content,
             parent_id=parent_id,
+            library_id=ctx.library_id,
         )
         return {"status": "ok", "node_id": node_id, "filename": file.filename}
     except ValueError as e:
@@ -248,7 +275,7 @@ async def bili_login_poll(qrcode_key: str,
 
 @router.post("/kb/import/lecture")
 async def import_lecture(req: LectureImportRequest,
-                         user_id: int = Depends(get_current_user)):
+                         user_id: LibraryContext = Depends(require_library_access("write"))):
     """
     导入视频课程链接（批量 / 合集全量）为讲义并入库（**入队即返回**）。
 
@@ -258,6 +285,7 @@ async def import_lecture(req: LectureImportRequest,
 
     进度经 `import_progress`（瞬态）逐集上报，终态经 `kb_updated` / `error`（落库）。
     """
+    ctx = unwrap_library_ctx(user_id)
     links = [req.url] + list(req.urls)
     links = [link.strip() for link in links if link and link.strip()]
     if not links:
@@ -272,14 +300,24 @@ async def import_lecture(req: LectureImportRequest,
         except RuntimeError as e:
             raise HTTPException(status_code=400, detail=str(e))
 
+    if req.parent_id is not None and ctx.library_id is not None:
+        parent = kb_manager.get_node(ctx.owner_id, req.parent_id, library_id=ctx.library_id)
+        if parent is None or parent.get("type") != "folder":
+            raise HTTPException(status_code=404, detail="目标目录不存在")
+
     try:
-        result = await import_queue.submit(
-            user_id, links, parent_id=req.parent_id,
+        submit_kwargs = dict(
+            parent_id=req.parent_id,
             transcript_source=req.transcript_source,
-            asr_model=req.asr_model or None, slides=req.slides, expand=req.expand,
+            asr_model=req.asr_model or None,
+            slides=req.slides,
+            expand=req.expand,
             languages=tuple(req.languages) or video_import.DEFAULT_SUBTITLE_LANGS,
             lecture_level=req.level,
         )
+        if ctx.library_id is not None:
+            submit_kwargs["library_id"] = ctx.library_id
+        result = await import_queue.submit(ctx.owner_id, links, **submit_kwargs)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     result["status"] = "queued"
@@ -289,9 +327,15 @@ async def import_lecture(req: LectureImportRequest,
 
 @router.get("/kb/import/tasks")
 async def list_import_tasks(limit: int = Query(20, ge=1, le=100),
-                            user_id: int = Depends(get_current_user)):
+                            user_id: LibraryContext = Depends(require_library_access("read"))):
     """导入队列（最近的任务 + 各自分集状态），前端定时轮询。"""
-    return {"tasks": import_queue.list_tasks(user_id, limit)}
+    ctx = unwrap_library_ctx(user_id)
+    tasks = (
+        import_queue.list_tasks(ctx.owner_id, limit, library_id=ctx.library_id)
+        if ctx.library_id is not None
+        else import_queue.list_tasks(ctx.owner_id, limit)
+    )
+    return {"tasks": tasks}
 
 
 @router.post("/kb/import/tasks/{task_id}/reorder")
@@ -348,24 +392,60 @@ async def import_task_action(task_id: str, action: str,
 
 @router.get("/kb/slides/{asset_key}/{name}")
 async def get_slide(asset_key: str, name: str,
-                    user_id: int = Depends(get_current_user)):
+                    user_id: LibraryContext = Depends(require_library_access("read"))):
     """讲义插图（幻灯片截图）。
 
     路径由 (user_id, asset_key, name) 完全推导且只在本用户目录下 —— 别人的
     asset_key 即使被猜到也读不到。`<img>` 发不了 Authorization 头，所以前端
     走 axios 取 blob 再换 objectURL（见 `KbTextPreviewDialog.vue`）。
     """
-    path = kb_manager.get_slide_path(user_id, asset_key, name)
+    ctx = unwrap_library_ctx(user_id)
+    path = (
+        kb_manager.get_slide_path(ctx.owner_id, asset_key, name, library_id=ctx.library_id)
+        if ctx.library_id is not None
+        else kb_manager.get_slide_path(ctx.owner_id, asset_key, name)
+    )
     if path is None:
         raise HTTPException(status_code=404, detail="截图不存在")
     return FileResponse(path, media_type="image/jpeg")
 
 
-@router.delete("/kb/node/{node_id}")
-async def delete_node(node_id: int, user_id: int = Depends(get_current_user)):
-    """删除文件/文件夹（文件夹递归删除所有子节点及索引）"""
+@router.post("/kb/node/{node_id}/move-library")
+async def move_node_to_library(node_id: int, req: MoveLibraryRequest,
+                               user_id: int = Depends(get_current_user)):
+    """将用户自有的单个资料或文件夹子树移到另一自有知识库（不触碰/不合并图谱）。"""
+    resolve_library_access(
+        actor_id=user_id, library_id=req.target_library_id, action="admin", required=True
+    )
+    node = kb_manager.get_node(user_id, node_id)
+    if node is None or node.get("user_id") != user_id:
+        raise HTTPException(status_code=404, detail="节点不存在")
+    src_lib = (node.get("library_id") or "").strip()
+    if src_lib:
+        resolve_library_access(actor_id=user_id, library_id=src_lib, action="admin")
     try:
-        result = kb_manager.delete_node(user_id, node_id)
+        moved_ids = kb_manager.move_subtree_to_library(
+            user_id,
+            node_id,
+            req.target_library_id,
+            target_parent_id=req.target_parent_id,
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    return {"moved_ids": moved_ids, "target_library_id": req.target_library_id}
+
+
+@router.delete("/kb/node/{node_id}")
+async def delete_node(node_id: int,
+                      user_id: LibraryContext = Depends(require_library_access("write"))):
+    """删除文件/文件夹（文件夹递归删除所有子节点及索引）"""
+    ctx = unwrap_library_ctx(user_id)
+    if ctx.library_id is not None:
+        existing = kb_manager.get_node(ctx.owner_id, node_id, library_id=ctx.library_id)
+        if existing is None:
+            raise HTTPException(status_code=404, detail="节点不存在")
+    try:
+        result = kb_manager.delete_node(ctx.owner_id, node_id)
         return {"status": "ok", **result}
     except ValueError as e:
         raise HTTPException(status_code=404, detail=str(e))
@@ -374,7 +454,7 @@ async def delete_node(node_id: int, user_id: int = Depends(get_current_user)):
 @router.get("/kb/node/{node_id}/text")
 async def get_node_text(node_id: int,
                         full: bool = Query(False, description="true=返回全文（编辑用）"),
-                        user_id: int = Depends(get_current_user)):
+                        user_id: LibraryContext = Depends(require_library_access("read"))):
     """
     读取文件节点已解析的正文（Markdown/纯文本原文），供前端渲染。
 
@@ -387,13 +467,14 @@ async def get_node_text(node_id: int,
     路径必须拿到全文；相应地前端要自己承担大文本的渲染开销（编辑态是 textarea，
     不进 marked，代价可控）。
     """
-    node = kb_manager.get_node(user_id, node_id)
-    if node is None or node.get("user_id") != user_id:
+    ctx = unwrap_library_ctx(user_id)
+    node = kb_manager.get_node(ctx.owner_id, node_id, library_id=ctx.library_id)
+    if node is None or node.get("user_id") != ctx.owner_id:
         raise HTTPException(status_code=404, detail="文件不存在")
     if node.get("type") != "file":
         raise HTTPException(status_code=400, detail="该节点是文件夹，请选择一个文件查看正文")
 
-    text = kb_manager.get_document_text(user_id, node_id)
+    text = kb_manager.get_document_text(ctx.owner_id, node_id)
     if not text or not text.strip():
         raise HTTPException(status_code=404,
                             detail="该文件没有可预览的正文（未解析或解析失败）")
@@ -420,7 +501,7 @@ def _is_editable(node: dict) -> bool:
 
 @router.put("/kb/node/{node_id}/text")
 async def update_node_text(node_id: int, req: KbTextUpdate,
-                           user_id: int = Depends(get_current_user)):
+                           user_id: LibraryContext = Depends(require_library_access("write"))):
     """
     覆盖文件节点的正文（知识库阅读器的「保存」）。
 
@@ -435,8 +516,9 @@ async def update_node_text(node_id: int, req: KbTextUpdate,
     客户端断连还会连带取消 —— 与建图同一条教训（见 `generate_graph`）。所以这里
     `runtime.spawn` 一个后台任务，完成后 `notify(KB_UPDATED)` 让前端刷新统计。
     """
-    node = kb_manager.get_node(user_id, node_id)
-    if node is None or node.get("user_id") != user_id:
+    ctx = unwrap_library_ctx(user_id)
+    node = kb_manager.get_node(ctx.owner_id, node_id, library_id=ctx.library_id)
+    if node is None or node.get("user_id") != ctx.owner_id:
         raise HTTPException(status_code=404, detail="文件不存在")
     if node.get("type") != "file":
         raise HTTPException(status_code=400, detail="该节点是文件夹，请选择一个文件")
@@ -452,11 +534,11 @@ async def update_node_text(node_id: int, req: KbTextUpdate,
         )
 
     try:
-        written = kb_manager.write_document_text(user_id, node_id, req.content)
+        written = kb_manager.write_document_text(ctx.owner_id, node_id, req.content)
     except ValueError as e:
         raise HTTPException(status_code=404, detail=str(e))
 
-    runtime.spawn(_reindex_after_save(user_id, node_id, node.get("name") or ""))
+    runtime.spawn(_reindex_after_save(ctx.owner_id, node_id, node.get("name") or ""))
 
     total = len(req.content)
     return {
@@ -496,7 +578,8 @@ async def _reindex_after_save(user_id: int, node_id: int, name: str) -> None:
 
 
 @router.get("/kb/node/{node_id}/raw")
-async def get_node_raw(node_id: int, user_id: int = Depends(get_current_user)):
+async def get_node_raw(node_id: int,
+                       user_id: LibraryContext = Depends(require_library_access("read"))):
     """
     读取文件节点的**原件**（上传时的原始字节），供前端「真预览」用。
 
@@ -509,13 +592,14 @@ async def get_node_raw(node_id: int, user_id: int = Depends(get_current_user)):
     inline 而非 attachment：预览场景不让浏览器直接弹下载。文件名走 RFC 5987 百分号编码
     —— 中文名直接进 header 会 latin-1 编码失败。
     """
-    node = kb_manager.get_node(user_id, node_id)
-    if node is None or node.get("user_id") != user_id:
+    ctx = unwrap_library_ctx(user_id)
+    node = kb_manager.get_node(ctx.owner_id, node_id, library_id=ctx.library_id)
+    if node is None or node.get("user_id") != ctx.owner_id:
         raise HTTPException(status_code=404, detail="文件不存在")
     if node.get("type") != "file":
         raise HTTPException(status_code=400, detail="该节点是文件夹，请选择一个文件")
 
-    path = kb_manager.get_raw_path(user_id, node_id)
+    path = kb_manager.get_raw_path(ctx.owner_id, node_id)
     if path is None:
         raise HTTPException(status_code=404,
                             detail="该文件没有原始文件（历史数据），请查看正文")
@@ -533,39 +617,71 @@ async def search(
     q: str = Query(..., min_length=1, description="查询文本"),
     node_id: int | None = Query(None, description="限定检索的文件节点范围"),
     top_k: int = Query(5, ge=1, le=20),
+    library_id: Optional[str] = Query(default=None, description="限定知识库 ID"),
+    cross_library: bool = Query(default=False, description="是否跨当前用户全部自有库联合检索"),
+    x_library_id: Optional[str] = Header(default=None, alias="X-Library-Id"),
     user_id: int = Depends(get_current_user),
 ):
     """
-    在目录范围内语义检索文档片段。
-
-    传 node_id=文件夹 → 递归收集该文件夹下所有文件再检索
-                         （文件夹里没有文件 → 返回空，**不是**退化成全库检索）
-    传 node_id=文件   → 只检索该文件
-    不传 node_id      → 检索该用户全部上传文档
-
-    「空范围」是合法结果而不是"没传范围"：用户点进一个还没传文件的文件夹，
-    期待的是"这里还没有资料"，不是"那就把别的文件夹的资料端上来"。
+    在目录与知识库作用域内语义检索文档片段（支持单库与跨自有库联合检索）。
     """
+    eff_lib = normalize_library_id(library_id, x_library_id)
+    eff_cross = cross_library if isinstance(cross_library, bool) else False
+    scope = resolve_rag_scope(
+        actor_id=user_id,
+        library_id=eff_lib,
+        cross_library=eff_cross,
+        store=library_store,
+    )
     try:
+        if scope.search_library_ids is not None:
+            lib_files = kb_manager.list_libraries_file_ids(
+                scope.owner_id, scope.search_library_ids
+            )
+            if node_id is not None:
+                collected = kb_manager.collect_files(scope.owner_id, node_id)
+                lib_set = set(lib_files)
+                node_ids = [f for f in collected if f in lib_set]
+            else:
+                node_ids = lib_files
+            results = await kb_manager.search(
+                scope.owner_id, q, node_ids=node_ids, top_k=top_k,
+                unscoped=(node_id is None),
+            )
+            file_lib_map = kb_manager.file_library_map(
+                scope.owner_id,
+                [int(r["node_id"]) for r in results if r.get("node_id") is not None],
+            )
+            for item in results:
+                nid = item.get("node_id")
+                lid = file_lib_map.get(int(nid), "") if nid is not None else ""
+                item["library_id"] = lid
+                item["library_name"] = scope.library_name_map.get(lid, "")
+            return {"results": results}
+
         node_ids = None
         if node_id is not None:
-            node_ids = kb_manager.collect_files(user_id, node_id)
-        results = await kb_manager.search(user_id, q, node_ids=node_ids, top_k=top_k)
+            node_ids = kb_manager.collect_files(scope.owner_id, node_id)
+        results = await kb_manager.search(scope.owner_id, q, node_ids=node_ids, top_k=top_k)
         return {"results": results}
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"检索失败: {str(e)}")
 
 
 @router.post("/kb/context")
-async def get_context(req: ContextRequest, user_id: int = Depends(get_current_user)):
+async def get_context(req: ContextRequest,
+                      user_id: LibraryContext = Depends(require_library_access("read"))):
     """
     收集目录范围内所有文件节点 ID（选择进对话上下文用）。
 
     递归收集，支持 max_depth 限制递归深度（仅文件夹有效）。
     返回: {"node_ids": [...], "file_count": n, "truncated": bool}
     """
+    ctx = unwrap_library_ctx(user_id)
     try:
-        node_ids = kb_manager.collect_files(user_id, req.node_id, max_depth=req.max_depth)
+        node_ids = kb_manager.collect_files(
+            ctx.owner_id, req.node_id, max_depth=req.max_depth, library_id=ctx.library_id
+        )
         return {
             "node_ids": node_ids,
             "file_count": len(node_ids),
@@ -576,9 +692,10 @@ async def get_context(req: ContextRequest, user_id: int = Depends(get_current_us
 
 
 @router.get("/kb/stats")
-async def stats(user_id: int = Depends(get_current_user)):
+async def stats(user_id: LibraryContext = Depends(require_library_access("read"))):
     """知识库索引统计"""
-    return kb_manager.stats(user_id)
+    ctx = unwrap_library_ctx(user_id)
+    return kb_manager.stats(ctx.owner_id, library_id=ctx.library_id)
 
 
 def _graph_generated_payload(subject: str, result: dict | None,
@@ -609,7 +726,7 @@ def _graph_generated_payload(subject: str, result: dict | None,
 
 @router.post("/kb/graph/generate")
 async def generate_graph(req: GraphGenerateRequest,
-                         user_id: int = Depends(get_current_user)):
+                         user_id: LibraryContext = Depends(require_library_access("write"))):
     """
     从选中的书籍/文件夹生成（或补全）该学科的知识图谱（AI 直接写库）。
 
@@ -640,17 +757,25 @@ async def generate_graph(req: GraphGenerateRequest,
       {"status": "accepted", "subject": str, "message": str}
       —— 只表示"已入队"。结果与明细一律看 `graph_updated` 通知。
     """
+    ctx = unwrap_library_ctx(user_id)
     if not req.node_ids:
         raise HTTPException(status_code=400, detail="请选择至少一个文件或文件夹作为书籍来源")
 
+    if ctx.library_id is not None:
+        for nid in req.node_ids:
+            if kb_manager.get_node(ctx.owner_id, nid, library_id=ctx.library_id) is None:
+                raise HTTPException(status_code=404, detail=f"文档或目录不存在：{nid}")
+
     # 占位必须在任何 await 之前完成：单事件循环里"检查 + 置位"之间无 await 即原子，
     # 两个并发请求只有一个能进（另一个在置位前就被拒）。
-    if not graph_generator.try_begin_graph_build(user_id, req.subject):
+    if not graph_generator.try_begin_graph_build(
+        ctx.owner_id, req.subject, library_id=ctx.library_id
+    ):
         raise HTTPException(status_code=409, detail="上一次建图尚未完成，请稍后再试")
 
     # 后台化：锁已占，交给后台任务跑完并释放（`_run_graph_build` 的 finally）。
     # 用 runtime.spawn 而非裸 create_task —— 后者返回值没人持有，可能被 GC 掉。
-    runtime.spawn(_run_graph_build(user_id, req.subject, req.node_ids))
+    runtime.spawn(_run_graph_build(ctx.owner_id, req.subject, req.node_ids, ctx.library_id))
     return {
         "status": "accepted",
         "subject": req.subject,
@@ -658,7 +783,8 @@ async def generate_graph(req: GraphGenerateRequest,
     }
 
 
-async def _run_graph_build(user_id: int, subject: str, node_ids: list[int]) -> None:
+async def _run_graph_build(user_id: int, subject: str, node_ids: list[int],
+                           library_id: str | None = None) -> None:
     """后台建图任务：跑完 → 发 `graph_updated` → 释放互斥锁（顺序由 finally 保证）。
 
     调用前提：互斥锁**已被端点占位**（`try_begin_graph_build` 成功）。
@@ -668,7 +794,12 @@ async def _run_graph_build(user_id: int, subject: str, node_ids: list[int]) -> N
     outcome: dict | None = None      # 成功 = aggregate；进通知 payload 供前端展示结果
     error_msg = ""
     try:
-        result = await graph_generator.generate_graph(user_id, subject, node_ids)
+        if library_id is not None:
+            result = await graph_generator.generate_graph(
+                user_id, subject, node_ids, library_id=library_id
+            )
+        else:
+            result = await graph_generator.generate_graph(user_id, subject, node_ids)
         outcome = result
         if result.get("error"):
             error_msg = result["error"]
@@ -680,7 +811,7 @@ async def _run_graph_build(user_id: int, subject: str, node_ids: list[int]) -> N
     finally:
         # 异常 / 取消（CancelledError 属 BaseException）都要释放，否则该用户被永久锁死、
         # 此后每次建图都 409。
-        graph_generator.end_graph_build(user_id)
+        graph_generator.end_graph_build(user_id, library_id=library_id)
         # 走到 finally 却既没有结果也没有错误 = 被取消（服务重启 / 关停）。
         if outcome is None and not error_msg:
             error_msg = "建图已中断（服务重启或关闭），已写入的部分保留"
@@ -695,7 +826,7 @@ async def _run_graph_build(user_id: int, subject: str, node_ids: list[int]) -> N
 
 
 @router.get("/kb/graph/status")
-async def graph_status(user_id: int = Depends(get_current_user)):
+async def graph_status(user_id: LibraryContext = Depends(require_library_access("read"))):
     """建图状态（前端刷新 / 换设备后据此恢复"生成中"任务卡）。
 
     为什么需要：建图已后台化（见 `generate_graph`），请求返回后任务还在跑；
@@ -710,12 +841,13 @@ async def graph_status(user_id: int = Depends(get_current_user)):
       {"building": bool, "subject": str, "progress": {"total": int, "filled": int,
        "percent": int}}   —— 没在建图时 subject 为空串、progress 为 None。
     """
-    if not graph_generator.is_graph_building(user_id):
+    ctx = unwrap_library_ctx(user_id)
+    if not graph_generator.is_graph_building(ctx.owner_id, library_id=ctx.library_id):
         return {"building": False, "subject": "", "progress": None}
 
-    subject = graph_generator.graph_build_subject(user_id)
+    subject = graph_generator.graph_build_subject(ctx.owner_id, library_id=ctx.library_id)
     progress = None
-    kg = KnowledgeGraph(user_id=user_id)
+    kg = _open_kg(ctx)
     try:
         nodes = kg.get_nodes_by_subject(subject) if subject else list(kg.nodes)
         total = len(nodes)
@@ -726,7 +858,7 @@ async def graph_status(user_id: int = Depends(get_current_user)):
             "percent": round(filled * 100 / total) if total else 0,
         }
     except Exception as e:                     # noqa: BLE001 —— 进度只是锦上添花
-        logger.warning(f"建图进度统计失败（user={user_id} subject={subject}）: {e}")
+        logger.warning(f"建图进度统计失败（user={ctx.owner_id} subject={subject}）: {e}")
     finally:
         kg.close()
 
@@ -782,7 +914,8 @@ def _node_exists(kg: KnowledgeGraph, node_id: str) -> bool:
 
 
 @router.get("/kb/lecture/{doc_id}")
-async def get_lecture(doc_id: int, user_id: int = Depends(get_current_user)):
+async def get_lecture(doc_id: int,
+                      user_id: LibraryContext = Depends(require_library_access("read"))):
     """结构化讲义：视频资产 + 知识点切片（每段带可点的时间链接）。
 
     与 `/kb/node/{id}/text` 的分工：后者给**正文**（任何人上传的文件都有），
@@ -795,7 +928,10 @@ async def get_lecture(doc_id: int, user_id: int = Depends(get_current_user)):
     返回: 见模块 docstring 的契约示例。没有 `lectures` 行 → 404 `[E-KB-001]`，
     前端据此把该文件当**普通文件**处理（这是运行时的正常分支，不是故障）。
     """
-    store = kb_manager.store(user_id)
+    ctx = unwrap_library_ctx(user_id)
+    store = kb_manager.store(ctx.owner_id)
+    if ctx.library_id is not None and store.get_node(doc_id, library_id=ctx.library_id) is None:
+        raise HTTPException(status_code=404, detail="文件不存在")
     lecture = store.get_lecture(doc_id)
     if lecture is None:
         raise _lecture_error(ErrorCode.KB_NOT_LECTURE)
@@ -805,7 +941,7 @@ async def get_lecture(doc_id: int, user_id: int = Depends(get_current_user)):
     url = lecture.get("url") or ""
     asset_key = doc.get("asset_key") or ""
 
-    kg = KnowledgeGraph(user_id=user_id)
+    kg = _open_kg(ctx)
     try:
         payload_segments = [{
             "seq": seg["seq"],
@@ -848,7 +984,7 @@ async def get_lecture(doc_id: int, user_id: int = Depends(get_current_user)):
 
 @router.get("/kb/lecture/{doc_id}/timeline")
 async def get_lecture_timeline(doc_id: int,
-                               user_id: int = Depends(get_current_user)):
+                               user_id: LibraryContext = Depends(require_library_access("read"))):
     """原始时间线（`cues` + `frames`）：重跑结构化的原料，也可直接画时间轴。
 
     数据来源 = `lectures.raw_timeline`（JSONL 原始件，只追加不改）+
@@ -857,7 +993,10 @@ async def get_lecture_timeline(doc_id: int,
     **空时间线不是错误**：`raw_timeline` 为空（老数据 / 转写路径没存）→ 返回两个空数组，
     不 500、不 404 —— 前端据此显示"这集没有时间线"，而不是把整页打成错误态。
     """
-    store = kb_manager.store(user_id)
+    ctx = unwrap_library_ctx(user_id)
+    store = kb_manager.store(ctx.owner_id)
+    if ctx.library_id is not None and store.get_node(doc_id, library_id=ctx.library_id) is None:
+        raise HTTPException(status_code=404, detail="文件不存在")
     lecture = store.get_lecture(doc_id)
     if lecture is None:
         raise _lecture_error(ErrorCode.KB_NOT_LECTURE)
@@ -878,7 +1017,7 @@ async def get_lecture_timeline(doc_id: int,
 
 @router.post("/kb/lecture/{doc_id}/restructure")
 async def restructure_lecture(doc_id: int,
-                              user_id: int = Depends(get_current_user)):
+                              user_id: LibraryContext = Depends(require_library_access("write"))):
     """重跑结构化：**不重新取词、不重新 ASR**（`raw_timeline` 就是为此存的）。
 
     与 `generate_graph` 同一套长任务纪律（这条是硬约束，不是风格）：
@@ -890,7 +1029,10 @@ async def restructure_lecture(doc_id: int,
     切片与成文由 `kb/lecture_builder.py` 完成（与导入队列是**同一份实现**），
     模型不可用时自动降级为时间等分 + 转写原文；`structured=True` 仍表示"有切片可用"。
     """
-    store = kb_manager.store(user_id)
+    ctx = unwrap_library_ctx(user_id)
+    store = kb_manager.store(ctx.owner_id)
+    if ctx.library_id is not None and store.get_node(doc_id, library_id=ctx.library_id) is None:
+        raise HTTPException(status_code=404, detail="文件不存在")
     lecture = store.get_lecture(doc_id)
     if lecture is None:
         raise _lecture_error(ErrorCode.KB_NOT_LECTURE)
@@ -905,7 +1047,7 @@ async def restructure_lecture(doc_id: int,
     node = store.get_node(doc_id) or {}
     # `rewrite_doc=True`：重跑后把新讲义写回文件正文并重建索引（否则知识库里
     # 还是导入那版，课时页却是新版 —— 同一集两种说法）。
-    runtime.spawn(_run_restructure(user_id, doc_id, node.get("name") or "",
+    runtime.spawn(_run_restructure(ctx.owner_id, doc_id, node.get("name") or "",
                                    rewrite_doc=True))
     return {"status": "accepted"}
 

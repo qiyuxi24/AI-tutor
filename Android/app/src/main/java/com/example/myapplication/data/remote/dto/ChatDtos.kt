@@ -27,6 +27,8 @@ data class ChatRequest(
     @SerializedName("kb_node_name") val kbNodeName: String? = null,
     /** 多端串行键：同 conv_id 的回合在服务端排队。 */
     @SerializedName("conv_id") val convId: String? = null,
+    /** 当前激活知识库 ID（可选，同步搭配 X-Library-Id 请求头发送）。 */
+    @SerializedName("library_id") val libraryId: String? = null,
 )
 
 data class ChatMessageDto(
@@ -212,10 +214,12 @@ data class KbTreeNodeDto(
     // 文件节点在后端不会返回 children 键；必须可空，否则 Gson 会注入 null 导致 NPE
     @SerializedName("children") val children: List<KbTreeNodeDto>? = null,
     @SerializedName("is_leaf") val isLeaf: Boolean = true,
-    @SerializedName("file_type") val fileType: String = "",
-    @SerializedName("status") val status: String = "",
+    @SerializedName("file_type") val fileType: String? = null,
+    @SerializedName("status") val status: String? = null,
 ) {
     fun childrenOrEmpty(): List<KbTreeNodeDto> = children.orEmpty()
+    fun fileTypeOrEmpty(): String = fileType.orEmpty()
+    fun statusOrEmpty(): String = status.orEmpty()
 }
 
 data class KbContextRequest(

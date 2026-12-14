@@ -3,9 +3,30 @@ from app.core.graph_order import is_unmastered, order_key
 
 
 class _PathsMixin:
+    def _scoped_prereq_edges(self) -> list[tuple[str, str]]:
+        """返回当前用户（及当前 library_id 作用域内）的 prerequisite 边 `(from_node, to_node)`。"""
+        if self.library_id is not None:
+            rows = self._conn.execute(
+                """
+                SELECT e.from_node, e.to_node
+                FROM edges e
+                JOIN nodes nf ON nf.id = e.from_node AND nf.user_id = e.user_id
+                JOIN nodes nt ON nt.id = e.to_node AND nt.user_id = e.user_id
+                WHERE e.relation = 'prerequisite' AND e.user_id = ?
+                  AND nf.library_id = ? AND nt.library_id = ?
+                """,
+                (self.user_id, self.library_id, self.library_id),
+            ).fetchall()
+        else:
+            rows = self._conn.execute(
+                "SELECT from_node, to_node FROM edges WHERE relation = 'prerequisite' AND user_id = ?",
+                (self.user_id,),
+            ).fetchall()
+        return [(r["from_node"], r["to_node"]) for r in rows]
+
     def get_prerequisites(self, node_id: str) -> list[str]:
         """
-        递归 CTE 获取某个节点的所有祖先前置节点 ID（仅当前用户）
+        递归 CTE 获取某个节点的所有祖先前置节点 ID（仅当前用户与当前库作用域）
 
         边方向（全库统一语义，与 add_edge / topological_sort / knowledge_writer
         的建边方向一致）：A → B (prerequisite) 表示 **A 是 B 的前置**，必须先学 A。
@@ -20,6 +41,30 @@ class _PathsMixin:
         都不同、去重永不生效）+ 无 visited，环上无限展开 → 单条同步查询占死
         --workers 1 的唯一事件循环，整个 /api 冻死约 52 小时。
         """
+        if self.library_id is not None:
+            if self.get_node(node_id) is None:
+                return []
+            rows = self._conn.execute("""
+                WITH RECURSIVE prereq_chain(node_id) AS (
+                    SELECT e.from_node
+                    FROM edges e
+                    JOIN nodes nf ON nf.id = e.from_node AND nf.user_id = e.user_id
+                    JOIN nodes nt ON nt.id = e.to_node AND nt.user_id = e.user_id
+                    WHERE e.to_node = ? AND e.relation = 'prerequisite' AND e.user_id = ?
+                      AND nf.library_id = ? AND nt.library_id = ?
+                    UNION
+                    SELECT e.from_node
+                    FROM edges e
+                    JOIN prereq_chain pc ON e.to_node = pc.node_id
+                    JOIN nodes nf ON nf.id = e.from_node AND nf.user_id = e.user_id
+                    WHERE e.relation = 'prerequisite' AND e.user_id = ?
+                      AND nf.library_id = ?
+                )
+                SELECT node_id FROM prereq_chain WHERE node_id != ?
+            """, (node_id, self.user_id, self.library_id, self.library_id,
+                  self.user_id, self.library_id, node_id)).fetchall()
+            return [r["node_id"] for r in rows]
+
         rows = self._conn.execute("""
             WITH RECURSIVE prereq_chain(node_id) AS (
                 -- 基础情况：node_id 的直接前置（所有指向它的边的 from）
@@ -70,20 +115,15 @@ class _PathsMixin:
         if not all_ids:
             return []
 
-        # 只取 prerequisite 边
-        prereq_edges = self._conn.execute(
-            "SELECT from_node, to_node FROM edges WHERE relation = 'prerequisite' AND user_id = ?",
-            (self.user_id,)
-        ).fetchall()
+        # 只取当前作用域内的 prerequisite 边
+        prereq_edges = self._scoped_prereq_edges()
 
         # 构建邻接表、入度表、前置表（前置表只服务于同层排序键）
         in_degree = {nid: 0 for nid in all_ids}
         adj = {nid: [] for nid in all_ids}
         prereqs_of = {nid: [] for nid in all_ids}
 
-        for edge in prereq_edges:
-            from_id = edge["from_node"]
-            to_id = edge["to_node"]
+        for from_id, to_id in prereq_edges:
             # from → to (prerequisite): from 是 to 的前置，所以应该先学 from
             # 拓扑排序中：from 先于 to
             if from_id in adj and to_id in in_degree:
@@ -166,11 +206,8 @@ class _PathsMixin:
                 })
 
         # 找根节点（入度为 0 的节点）
-        prereq_edges = self._conn.execute(
-            "SELECT from_node, to_node FROM edges WHERE relation = 'prerequisite' AND user_id = ?",
-            (self.user_id,)
-        ).fetchall()
-        has_incoming = {e["to_node"] for e in prereq_edges}
+        prereq_edges = self._scoped_prereq_edges()
+        has_incoming = {to_id for _, to_id in prereq_edges}
         root_nodes = [n for n in ordered if n not in has_incoming]
 
         # 推荐下一步：顺序上第一个"还没学会"的节点
@@ -239,7 +276,10 @@ class _PathsMixin:
         返回:
             True 如果 from_id 可以通过若干 prerequisite 边到达 to_id
         """
-        # BFS 搜索 prerequisite 路径
+        # BFS 搜索 prerequisite 路径（按当前库作用域过滤）
+        allowed_ids = set(self.get_node_ids()) if self.library_id is not None else None
+        if allowed_ids is not None and (from_id not in allowed_ids or to_id not in allowed_ids):
+            return False
         visited = {from_id}
         queue = [from_id]
         while queue:
@@ -250,6 +290,8 @@ class _PathsMixin:
             ).fetchall()
             for row in rows:
                 neighbor = row["to_node"]
+                if allowed_ids is not None and neighbor not in allowed_ids:
+                    continue
                 if neighbor == to_id:
                     return True
                 if neighbor not in visited:

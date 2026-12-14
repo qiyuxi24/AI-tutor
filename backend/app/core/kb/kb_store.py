@@ -26,21 +26,23 @@ class KbStore:
         self.data_dir = Path(data_dir)
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.db_path = self.data_dir / "kb.db"
-        self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
+        self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False, timeout=10.0)
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA journal_mode=WAL")
         self._conn.execute("PRAGMA foreign_keys=ON")
+        self._conn.execute("PRAGMA busy_timeout=10000")
         self._create_tables()
 
     def _create_tables(self) -> None:
         with self._conn:
             self._conn.execute("""
                 CREATE TABLE IF NOT EXISTS nodes (
-                    id        INTEGER PRIMARY KEY AUTOINCREMENT,
-                    parent_id INTEGER,          -- NULL = 根目录下
-                    name      TEXT NOT NULL,
-                    type      TEXT NOT NULL,    -- 'folder' / 'file'
-                    user_id   INTEGER NOT NULL,
+                    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+                    parent_id  INTEGER,          -- NULL = 根目录下
+                    name       TEXT NOT NULL,
+                    type       TEXT NOT NULL,    -- 'folder' / 'file'
+                    user_id    INTEGER NOT NULL,
+                    library_id TEXT NOT NULL DEFAULT '',
                     created_at TEXT DEFAULT (datetime('now'))
                 )
             """)
@@ -52,20 +54,33 @@ class KbStore:
                     file_size    INTEGER DEFAULT 0,
                     status       TEXT DEFAULT 'parsed',  -- 'pending' / 'parsed' / 'failed'
                     asset_key    TEXT DEFAULT '',        -- 讲义截图目录键（data/kb/{uid}/slides/{key}）
+                    library_id   TEXT NOT NULL DEFAULT '',
                     created_at   TEXT DEFAULT (datetime('now'))
                 )
             """)
             # 老库补列：CREATE TABLE IF NOT EXISTS 不会给已存在的表加字段
+            node_cols = {row["name"] for row in
+                         self._conn.execute("PRAGMA table_info(nodes)").fetchall()}
+            if "library_id" not in node_cols:
+                self._conn.execute(
+                    "ALTER TABLE nodes ADD COLUMN library_id TEXT NOT NULL DEFAULT ''")
             cols = {row["name"] for row in
                     self._conn.execute("PRAGMA table_info(documents)").fetchall()}
             if "asset_key" not in cols:
                 self._conn.execute(
                     "ALTER TABLE documents ADD COLUMN asset_key TEXT DEFAULT ''")
+            if "library_id" not in cols:
+                self._conn.execute(
+                    "ALTER TABLE documents ADD COLUMN library_id TEXT NOT NULL DEFAULT ''")
             self._conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_nodes_parent ON nodes (parent_id, user_id)"
             )
             self._conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_nodes_user ON nodes (user_id)"
+            )
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_kb_nodes_user_library "
+                "ON nodes (user_id, library_id, parent_id)"
             )
             self._create_import_tables()
             self._create_lecture_tables()
@@ -170,6 +185,7 @@ class KbStore:
                     asr_model         TEXT DEFAULT '',
                     slides            INTEGER DEFAULT 0,
                     parent_id         INTEGER,
+                    library_id        TEXT NOT NULL DEFAULT '',
                     lecture_level     TEXT DEFAULT 'lecture',  -- transcript / lecture（见 lecture_builder）
                     total             INTEGER DEFAULT 0,
                     done              INTEGER DEFAULT 0,
@@ -223,6 +239,7 @@ class KbStore:
                          self._conn.execute("PRAGMA table_info(import_tasks)").fetchall()}
             for column, ddl in (
                 ("lecture_level", "TEXT DEFAULT 'lecture'"),
+                ("library_id", "TEXT NOT NULL DEFAULT ''"),
             ):
                 if column not in task_cols:
                     self._conn.execute(
@@ -348,51 +365,69 @@ class KbStore:
     #  目录操作
     # ────────────────────────────────────────────
 
-    def create_folder(self, user_id: int, name: str, parent_id: Optional[int] = None) -> int:
+    def create_folder(self, user_id: int, name: str, parent_id: Optional[int] = None,
+                      library_id: Optional[str] = None) -> int:
         """创建文件夹，返回新节点 ID"""
+        lib = (library_id or "").strip() if library_id is not None else ""
         if parent_id is not None:
-            parent = self.get_node(parent_id)
+            parent = self.get_node(parent_id, library_id=library_id)
             if parent is None or parent["user_id"] != user_id:
                 raise ValueError("父目录不存在")
             if parent["type"] != "folder":
                 raise ValueError("父节点不是文件夹")
+            parent_lib = (parent.get("library_id") or "").strip()
+            if library_id is None:
+                lib = parent_lib
         with self._conn:
             cur = self._conn.execute(
-                "INSERT INTO nodes (parent_id, name, type, user_id) VALUES (?, ?, 'folder', ?)",
-                (parent_id, name, user_id),
+                "INSERT INTO nodes (parent_id, name, type, user_id, library_id)"
+                " VALUES (?, ?, 'folder', ?, ?)",
+                (parent_id, name, user_id, lib),
             )
             return cur.lastrowid
 
     def add_file(self, user_id: int, name: str, parent_id: Optional[int],
                  file_type: str, extract_text: str, file_size: int = 0,
-                 asset_key: str = "") -> int:
+                 asset_key: str = "", library_id: Optional[str] = None) -> int:
         """添加一个已解析的文件节点，返回节点 ID。
 
         `asset_key` 只给讲义用（截图目录键）；普通上传留空。
         """
+        lib = (library_id or "").strip() if library_id is not None else ""
         if parent_id is not None:
-            parent = self.get_node(parent_id)
+            parent = self.get_node(parent_id, library_id=library_id)
             if parent is None or parent["user_id"] != user_id:
                 raise ValueError("父目录不存在")
             if parent["type"] != "folder":
                 raise ValueError("父节点不是文件夹")
+            parent_lib = (parent.get("library_id") or "").strip()
+            if library_id is None:
+                lib = parent_lib
         with self._conn:
             cur = self._conn.execute(
-                "INSERT INTO nodes (parent_id, name, type, user_id) VALUES (?, ?, 'file', ?)",
-                (parent_id, name, user_id),
+                "INSERT INTO nodes (parent_id, name, type, user_id, library_id)"
+                " VALUES (?, ?, 'file', ?, ?)",
+                (parent_id, name, user_id, lib),
             )
             node_id = cur.lastrowid
             self._conn.execute("""
-                INSERT INTO documents (node_id, file_type, extract_text, file_size, status, asset_key)
-                VALUES (?, ?, ?, ?, 'parsed', ?)
-            """, (node_id, file_type, extract_text, file_size, asset_key or ""))
+                INSERT INTO documents
+                    (node_id, file_type, extract_text, file_size, status, asset_key, library_id)
+                VALUES (?, ?, ?, ?, 'parsed', ?, ?)
+            """, (node_id, file_type, extract_text, file_size, asset_key or "", lib))
             return node_id
 
-    def get_node(self, node_id: int) -> Optional[dict]:
-        """根据 ID 查找节点"""
-        row = self._conn.execute(
-            "SELECT * FROM nodes WHERE id = ?", (node_id,)
-        ).fetchone()
+    def get_node(self, node_id: int, library_id: Optional[str] = None) -> Optional[dict]:
+        """根据 ID 查找节点（传 library_id 时同时限定库）"""
+        if library_id is not None:
+            row = self._conn.execute(
+                "SELECT * FROM nodes WHERE id = ? AND library_id = ?",
+                (node_id, library_id),
+            ).fetchone()
+        else:
+            row = self._conn.execute(
+                "SELECT * FROM nodes WHERE id = ?", (node_id,)
+            ).fetchone()
         return dict(row) if row else None
 
     def get_node_path(self, user_id: int, node_id: int) -> str:
@@ -425,21 +460,122 @@ class KbStore:
             return ""
         return "/" + "/".join(reversed(parts))
 
-    def get_children(self, user_id: int, parent_id: Optional[int]) -> list[dict]:
-        """获取某目录下的直接子节点"""
-        if parent_id is None:
+    def get_children(self, user_id: int, parent_id: Optional[int],
+                     library_id: Optional[str] = None) -> list[dict]:
+        """获取某目录下的直接子节点（传 library_id 时按库过滤）"""
+        order = "ORDER BY CASE WHEN type='folder' THEN 0 ELSE 1 END, name"
+        if library_id is not None:
+            if parent_id is None:
+                rows = self._conn.execute(
+                    f"SELECT * FROM nodes WHERE user_id = ? AND library_id = ?"
+                    f" AND parent_id IS NULL {order}",
+                    (user_id, library_id),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    f"SELECT * FROM nodes WHERE user_id = ? AND library_id = ?"
+                    f" AND parent_id = ? {order}",
+                    (user_id, library_id, parent_id),
+                ).fetchall()
+        elif parent_id is None:
             rows = self._conn.execute(
-                "SELECT * FROM nodes WHERE user_id = ? AND parent_id IS NULL ORDER BY "
-                "CASE WHEN type='folder' THEN 0 ELSE 1 END, name",
+                f"SELECT * FROM nodes WHERE user_id = ? AND parent_id IS NULL {order}",
                 (user_id,),
             ).fetchall()
         else:
             rows = self._conn.execute(
-                "SELECT * FROM nodes WHERE user_id = ? AND parent_id = ? ORDER BY "
-                "CASE WHEN type='folder' THEN 0 ELSE 1 END, name",
+                f"SELECT * FROM nodes WHERE user_id = ? AND parent_id = ? {order}",
                 (user_id, parent_id),
             ).fetchall()
         return [dict(r) for r in rows]
+
+    def list_library_file_ids(self, user_id: int, library_id: str) -> list[int]:
+        """列出某知识库下的全部文件节点 ID（按 id 升序）。"""
+        rows = self._conn.execute(
+            "SELECT id FROM nodes WHERE user_id = ? AND library_id = ? AND type = 'file'"
+            " ORDER BY id",
+            (user_id, library_id),
+        ).fetchall()
+        return [int(r["id"]) for r in rows]
+
+    def list_libraries_file_ids(self, user_id: int, library_ids: list[str]) -> list[int]:
+        """列出多个知识库下的全部文件节点 ID（500 条分批 IN；空列表直接返回 []）。"""
+        libs = list(dict.fromkeys(str(lid).strip() for lid in (library_ids or []) if str(lid).strip()))
+        if not libs:
+            return []
+        out: list[int] = []
+        for i in range(0, len(libs), 500):
+            batch = libs[i:i + 500]
+            marks = ",".join("?" * len(batch))
+            rows = self._conn.execute(
+                f"SELECT id FROM nodes WHERE user_id = ? AND type = 'file'"
+                f" AND library_id IN ({marks}) ORDER BY id",
+                (user_id, *batch),
+            ).fetchall()
+            out.extend(int(r["id"]) for r in rows)
+        return sorted(set(out))
+
+    def file_library_map(self, user_id: int, file_ids: list[int]) -> dict[int, str]:
+        """按文件节点 ID 批量反查归属 `library_id`（500 条分批 IN）。"""
+        ids = list(dict.fromkeys(int(fid) for fid in (file_ids or [])))
+        if not ids:
+            return {}
+        out: dict[int, str] = {}
+        for i in range(0, len(ids), 500):
+            batch = ids[i:i + 500]
+            marks = ",".join("?" * len(batch))
+            rows = self._conn.execute(
+                f"SELECT id, library_id FROM nodes WHERE user_id = ? AND id IN ({marks})",
+                (user_id, *batch),
+            ).fetchall()
+            for r in rows:
+                out[int(r["id"])] = str(r["library_id"] or "")
+        return out
+
+    def move_subtree_to_library(
+        self,
+        user_id: int,
+        node_id: int,
+        target_library_id: str,
+        target_parent_id: Optional[int] = None,
+    ) -> list[int]:
+        """将单个文件或文件夹整棵子树移动到同一用户的目标知识库，返回移动的节点 ID 列表。"""
+        target_lib = (target_library_id or "").strip()
+        if not target_lib:
+            raise ValueError("目标知识库 ID 不能为空")
+        root = self.get_node(node_id)
+        if root is None or root["user_id"] != user_id:
+            raise ValueError("节点不存在")
+
+        subtree: list[int] = []
+        self._collect_ids(user_id, node_id, subtree)
+
+        if target_parent_id is not None:
+            parent = self.get_node(target_parent_id)
+            if parent is None or parent["user_id"] != user_id:
+                raise ValueError("目标父目录不存在")
+            if parent["type"] != "folder":
+                raise ValueError("目标父节点不是文件夹")
+            if (parent.get("library_id") or "") != target_lib:
+                raise ValueError("目标父目录不属于目标知识库")
+            if target_parent_id in subtree:
+                raise ValueError("不能将目录移动到其自身子树内")
+
+        marks = ",".join("?" * len(subtree))
+        with self._conn:
+            self._conn.execute(
+                "UPDATE nodes SET parent_id = ? WHERE id = ? AND user_id = ?",
+                (target_parent_id, node_id, user_id),
+            )
+            self._conn.execute(
+                f"UPDATE nodes SET library_id = ? WHERE user_id = ? AND id IN ({marks})",
+                (target_lib, user_id, *subtree),
+            )
+            self._conn.execute(
+                f"UPDATE documents SET library_id = ? WHERE node_id IN ({marks})",
+                (target_lib, *subtree),
+            )
+        return subtree
 
     def get_document(self, node_id: int) -> Optional[dict]:
         """获取文件的解析文档"""
@@ -475,7 +611,8 @@ class KbStore:
             )
 
     def collect_descendant_files(self, user_id: int, node_id: int,
-                                 max_depth: Optional[int] = None) -> list[int]:
+                                 max_depth: Optional[int] = None,
+                                 library_id: Optional[str] = None) -> list[int]:
         """
         收集某节点下所有文件节点 ID（递归）。
 
@@ -483,30 +620,34 @@ class KbStore:
             node_id:   起始节点（文件夹或文件）
             max_depth: 最大递归深度（None=不限）。文件夹自身深度为 0，
                        子文件夹深度 +1。用于限制递归范围。
+            library_id: 可选库作用域；若起始节点不属于该库返回空列表。
 
         返回:
             文件节点 ID 列表。如果起始节点本身是文件，返回 [node_id]。
         """
-        node = self.get_node(node_id)
+        node = self.get_node(node_id, library_id=library_id)
         if node is None or node["user_id"] != user_id:
             return []
         if node["type"] == "file":
             return [node_id]
 
         result: list[int] = []
-        self._dfs_collect(user_id, node_id, 0, max_depth, result)
+        self._dfs_collect(user_id, node_id, 0, max_depth, result, library_id=library_id)
         return result
 
     def _dfs_collect(self, user_id: int, parent_id: int, depth: int,
-                     max_depth: Optional[int], result: list[int]) -> None:
+                     max_depth: Optional[int], result: list[int],
+                     library_id: Optional[str] = None) -> None:
         """DFS 递归收集文件夹下所有文件"""
-        for child in self.get_children(user_id, parent_id):
+        for child in self.get_children(user_id, parent_id, library_id=library_id):
             if child["type"] == "file":
                 result.append(child["id"])
             else:  # folder
                 if max_depth is not None and depth + 1 > max_depth:
                     continue
-                self._dfs_collect(user_id, child["id"], depth + 1, max_depth, result)
+                self._dfs_collect(
+                    user_id, child["id"], depth + 1, max_depth, result, library_id=library_id
+                )
 
     def delete_node_recursive(self, user_id: int, node_id: int) -> list[int]:
         """
@@ -540,7 +681,8 @@ class KbStore:
         for child in self.get_children(user_id, node_id):
             self._collect_ids(user_id, child["id"], result)
 
-    def build_tree(self, user_id: int, parent_id: Optional[int] = None) -> list[dict]:
+    def build_tree(self, user_id: int, parent_id: Optional[int] = None,
+                   library_id: Optional[str] = None) -> list[dict]:
         """
         构建目录树（嵌套结构），供前端渲染。
 
@@ -559,16 +701,17 @@ class KbStore:
         except sqlite3.OperationalError:      # 老库还没建这两张表
             structured = set()
 
-        children = self.get_children(user_id, parent_id)
+        children = self.get_children(user_id, parent_id, library_id=library_id)
         tree = []
         for child in children:
             item = {
                 "id": child["id"],
                 "name": child["name"],
                 "type": child["type"],
+                "library_id": child.get("library_id") or "",
             }
             if child["type"] == "folder":
-                item["children"] = self.build_tree(user_id, child["id"])
+                item["children"] = self.build_tree(user_id, child["id"], library_id=library_id)
                 item["is_leaf"] = not item["children"]
             else:
                 item["is_leaf"] = True
@@ -587,7 +730,8 @@ class KbStore:
     def create_import_task(self, user_id: int, items: list[tuple], *,
                            transcript_source: str = "auto", asr_model: str = "",
                            slides: bool = False, parent_id: Optional[int] = None,
-                           title: str = "", lecture_level: str = "lecture") -> str:
+                           title: str = "", lecture_level: str = "lecture",
+                           library_id: str = "") -> str:
         """建任务 + 全部待办分集（一次提交 = 一个任务）。返回 task_id。
 
         `items` 每项是 `(url, title)` 或 `(url, title, collection, folder_seq)`：
@@ -600,10 +744,12 @@ class KbStore:
         with self._conn:
             self._conn.execute(
                 "INSERT INTO import_tasks (id, user_id, title, transcript_source,"
-                " asr_model, slides, parent_id, total, lecture_level, created_at, updated_at)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'), datetime('now'))",
+                " asr_model, slides, parent_id, library_id, total, lecture_level,"
+                " created_at, updated_at)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'), datetime('now'))",
                 (task_id, user_id, (title or "")[:200], transcript_source, asr_model or "",
-                 int(bool(slides)), parent_id, len(items), lecture_level or "lecture"),
+                 int(bool(slides)), parent_id, (library_id or "").strip(),
+                 len(items), lecture_level or "lecture"),
             )
             for position, row in enumerate(items):
                 url, item_title = row[0], row[1]
@@ -623,17 +769,25 @@ class KbStore:
         ).fetchone()
         return dict(row) if row else None
 
-    def list_import_tasks(self, user_id: int, limit: int = 20) -> list[dict]:
+    def list_import_tasks(self, user_id: int, limit: int = 20,
+                          library_id: Optional[str] = None) -> list[dict]:
         """最近的任务 + 各自的分集（前端队列面板用）。
 
         分集带上 `duration_secs`（本集实际用时）：队列行要显示"这集跑了多久 / 还要多久"，
         而 `created_at` 是入队时间（整批相同），只有 `started_at → finished_at` 才是耗时。
         """
-        rows = self._conn.execute(
-            "SELECT * FROM import_tasks WHERE user_id = ?"
-            " ORDER BY created_at DESC, rowid DESC LIMIT ?",
-            (user_id, limit),
-        ).fetchall()
+        if library_id is not None:
+            rows = self._conn.execute(
+                "SELECT * FROM import_tasks WHERE user_id = ? AND library_id = ?"
+                " ORDER BY created_at DESC, rowid DESC LIMIT ?",
+                (user_id, library_id, limit),
+            ).fetchall()
+        else:
+            rows = self._conn.execute(
+                "SELECT * FROM import_tasks WHERE user_id = ?"
+                " ORDER BY created_at DESC, rowid DESC LIMIT ?",
+                (user_id, limit),
+            ).fetchall()
         tasks = []
         for row in rows:
             task = dict(row)

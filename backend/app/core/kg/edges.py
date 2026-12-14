@@ -122,6 +122,8 @@ class _EdgesMixin:
             ValueError: 边不存在
             PermissionError: AI 试图删除人类创建的边
         """
+        if not self._edge_in_scope(edge_id):
+            raise ValueError(f"边不存在或不属于当前知识库：id={edge_id}")
         self._guard_human_edge(caller, edge_id)
 
         with self._conn:
@@ -155,6 +157,8 @@ class _EdgesMixin:
 
         if not updates:
             return
+        if not self._edge_in_scope(edge_id):
+            raise ValueError(f"边不存在或不属于当前知识库：id={edge_id}")
 
         # ★ 防止循环前置依赖（2026-10-22 线上事故补漏）：本入口原先没有任何环检查
         #   —— 把一条 related 边改成 prerequisite 就绕过了 add_edge 的 _has_path 防线。

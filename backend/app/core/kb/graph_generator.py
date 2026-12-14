@@ -72,33 +72,54 @@ logger = logging.getLogger("ai-tutor")
 # 2026-11-15：建图改为后台任务（`runtime.spawn`，见 `api/v1/kb.py`）→ 值顺带记**学科名**，
 # 供 `GET /kb/graph/status` 在刷新/换设备后恢复"生成中"状态（原先请求内 await，
 # 客户端一断连就被取消，刷新回来也查不到任何痕迹）。
-_GRAPH_INFLIGHT: dict[int, str] = {}
+_GRAPH_INFLIGHT: dict[tuple[int, str], str] = {}
 
 
-def is_graph_building(user_id: int) -> bool:
-    """该用户是否已有建图在跑（只读查询，供破坏性端点判断"现在动图谱合不合适"）。"""
-    return user_id in _GRAPH_INFLIGHT
+def _inflight_key(user_id: int, library_id: Optional[str] = None) -> tuple[int, str]:
+    return (int(user_id), (library_id or "").strip())
 
 
-def graph_build_subject(user_id: int) -> str:
-    """该用户正在建图的学科名（没在跑 → 空串）。"""
-    return _GRAPH_INFLIGHT.get(user_id, "")
+def is_graph_building(user_id: int, library_id: Optional[str] = None) -> bool:
+    """该用户（或指定知识库）是否已有建图在跑。
+
+    传了 `library_id` 时仅检查该库（跨库隔离，不泄露也不阻塞其他库）；
+    未传 `library_id` 时兼容老路径，检查该用户任意库是否在建图。
+    """
+    uid = int(user_id)
+    if library_id is not None:
+        return (uid, library_id.strip()) in _GRAPH_INFLIGHT
+    return any(u == uid for u, _ in _GRAPH_INFLIGHT)
 
 
-def try_begin_graph_build(user_id: int, subject: str = "") -> bool:
-    """原子占位：已在建图返回 False（调用方转 409），否则占位并返回 True。
+def graph_build_subject(user_id: int, library_id: Optional[str] = None) -> str:
+    """该用户（或指定知识库）正在建图的学科名（没在跑 → 空串）。"""
+    uid = int(user_id)
+    if library_id is not None:
+        return _GRAPH_INFLIGHT.get((uid, library_id.strip()), "")
+    if (uid, "") in _GRAPH_INFLIGHT:
+        return _GRAPH_INFLIGHT[(uid, "")]
+    for (u, _), subj in _GRAPH_INFLIGHT.items():
+        if u == uid:
+            return subj
+    return ""
+
+
+def try_begin_graph_build(user_id: int, subject: str = "",
+                          library_id: Optional[str] = None) -> bool:
+    """原子占位：同库已有建图返回 False（调用方转 409），否则占位并返回 True。
 
     调用方必须保证"检查 + 置位"之间无 await（单事件循环下即原子）。
     """
-    if user_id in _GRAPH_INFLIGHT:
+    key = _inflight_key(user_id, library_id)
+    if key in _GRAPH_INFLIGHT:
         return False
-    _GRAPH_INFLIGHT[user_id] = subject
+    _GRAPH_INFLIGHT[key] = subject
     return True
 
 
-def end_graph_build(user_id: int) -> None:
+def end_graph_build(user_id: int, library_id: Optional[str] = None) -> None:
     """释放占位（必须放 finally）。"""
-    _GRAPH_INFLIGHT.pop(user_id, None)
+    _GRAPH_INFLIGHT.pop(_inflight_key(user_id, library_id), None)
 
 
 # 语义去重：嵌入相似度候选阈值（近似粗筛，最终由 LLM 二次确认）。
@@ -557,12 +578,14 @@ class GraphGenerator:
     # ────────────────────────────────────────────
 
     @staticmethod
-    def _load_book_texts(user_id: int, node_ids: list[int]) -> list[dict]:
+    def _load_book_texts(user_id: int, node_ids: list[int],
+                         library_id: Optional[str] = None) -> list[dict]:
         """
         从 KB 读取指定文件节点的解析文本。
 
         参数:
-            node_ids: KB 中的文件节点 ID 列表（文件夹需先展开为文件）
+            node_ids:   KB 中的文件节点 ID 列表（文件夹需先展开为文件）
+            library_id: 可选知识库 ID；传入时跳过非该库文件，防跨库泄露
 
         返回:
             [{"node_id": int, "name": str, "text": str}, ...]
@@ -571,7 +594,11 @@ class GraphGenerator:
         results = []
         for nid in node_ids:
             try:
-                node = kb_manager.get_node(user_id, nid)
+                node = (
+                    kb_manager.get_node(user_id, nid, library_id=library_id)
+                    if library_id is not None
+                    else kb_manager.get_node(user_id, nid)
+                )
                 if not node or node.get("type") != "file":
                     continue
                 text = kb_manager._get_store(user_id).get_document_text(nid)
@@ -585,7 +612,8 @@ class GraphGenerator:
                 logger.warning(f"读取文档 {nid} 失败: {e}")
         return results
 
-    def _resolve_files(self, kb_node_ids: list[int]) -> tuple[list[int], str]:
+    def _resolve_files(self, kb_node_ids: list[int],
+                       library_id: Optional[str] = None) -> tuple[list[int], str]:
         """
         KB 节点（文件/文件夹）→ 文件 ID 列表。文件夹自动展开，
         其名字作为知识板块名（只取第一个文件夹名）。
@@ -595,7 +623,11 @@ class GraphGenerator:
         file_ids: list[int] = []
         board = ""
         for nid in kb_node_ids:
-            node = kb_manager.get_node(self.user_id, nid)
+            node = (
+                kb_manager.get_node(self.user_id, nid, library_id=library_id)
+                if library_id is not None
+                else kb_manager.get_node(self.user_id, nid)
+            )
             if not node:
                 continue
             if node.get("type") == "file":
@@ -604,7 +636,12 @@ class GraphGenerator:
             folder_name = (node.get("name") or "").strip()
             if folder_name and not board:
                 board = folder_name
-            file_ids.extend(kb_manager.collect_files(self.user_id, nid))
+            collected = (
+                kb_manager.collect_files(self.user_id, nid, library_id=library_id)
+                if library_id is not None
+                else kb_manager.collect_files(self.user_id, nid)
+            )
+            file_ids.extend(collected)
         return file_ids, board
 
     # ────────────────────────────────────────────
@@ -1482,8 +1519,13 @@ class GraphGenerator:
         filled: list[str] = []
         rejected: list[str] = []
         failed = 0
+        kg_lib_id = getattr(kg, "library_id", None)
         for kb_id, by_section in groups.items():
-            books = self._load_book_texts(self.user_id, [kb_id])
+            books = (
+                self._load_book_texts(self.user_id, [kb_id], library_id=kg_lib_id)
+                if kg_lib_id is not None
+                else self._load_book_texts(self.user_id, [kb_id])
+            )
             if not books:
                 logger.warning(
                     f"续填（{subject}）：来源书籍 {kb_id} 读不到文本，"
@@ -1573,7 +1615,12 @@ class GraphGenerator:
             file_ids: KB 中的**文件**节点 ID（文件夹已由 _resolve_files 展开）
             board:    知识板块名，非空时新节点归属该板块
         """
-        books = self._load_book_texts(self.user_id, file_ids)
+        kg_lib_id = getattr(kg, "library_id", None)
+        books = (
+            self._load_book_texts(self.user_id, file_ids, library_id=kg_lib_id)
+            if kg_lib_id is not None
+            else self._load_book_texts(self.user_id, file_ids)
+        )
         if not books:
             return {"subject": subject,
                     "error": "没有可处理的书籍文本，请先上传并解析书籍"}
@@ -1772,16 +1819,22 @@ class GraphGenerator:
         返回: {subject, board, processed_books, created_nodes, created_edges,
                skipped_nodes, merged_nodes, ...}
         """
-        file_ids, board = self._resolve_files(kb_node_ids)
+        kg_lib_id = getattr(kg, "library_id", None)
+        file_ids, board = (
+            self._resolve_files(kb_node_ids, library_id=kg_lib_id)
+            if kg_lib_id is not None
+            else self._resolve_files(kb_node_ids)
+        )
         return await self._generate(kg, subject, file_ids, board=board)
 
 
 # 便捷函数：从 API 层调用
 async def generate_graph(user_id: int, subject: str,
-                         kb_node_ids: list[int]) -> dict:
+                         kb_node_ids: list[int],
+                         library_id: str | None = None) -> dict:
     """便捷函数（API 层唯一入口）：创建 KnowledgeGraph + GraphGenerator 并执行生成"""
     from app.core.knowledge_graph import KnowledgeGraph
-    kg = KnowledgeGraph(user_id=user_id)
+    kg = KnowledgeGraph(user_id=user_id, library_id=library_id)
     try:
         gen = GraphGenerator(user_id)
         return await gen.generate_graph(kg, subject, kb_node_ids)

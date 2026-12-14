@@ -273,6 +273,7 @@ fun ChatScreen(
     ) {
         ChatTopBar(
             title = state.headerTitle,
+            activeLibraryName = state.activeLibraryName,
             isStreaming = state.isStreaming,
             isLoadingMessages = state.isLoadingMessages,
             canNewChat = state.canNewChat,
@@ -499,6 +500,7 @@ private fun KbScopeBar(
 @Composable
 private fun ChatTopBar(
     title: String,
+    activeLibraryName: String,
     isStreaming: Boolean,
     isLoadingMessages: Boolean,
     canNewChat: Boolean,
@@ -558,13 +560,16 @@ private fun ChatTopBar(
                 val statusHint = when {
                     isStreaming -> "正在思考与回复…"
                     isLoadingMessages -> "正在加载历史对话…"
+                    activeLibraryName.isNotBlank() -> activeLibraryName
                     else -> null
                 }
                 if (statusHint != null) {
                     Text(
                         text = statusHint,
                         style = MaterialTheme.typography.labelSmall,
-                        color = colors.purple,
+                        color = if (isStreaming || isLoadingMessages) colors.purple else colors.textSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
                 }
             }

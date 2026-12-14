@@ -27,6 +27,7 @@ class ChatRepository(private val chatApi: ChatApi) {
         currentNode: String? = null,
         kbNodeIds: List<Long>? = null,
         kbNodeName: String? = null,
+        libraryId: String? = null,
     ): Flow<ChatEvent> {
         val payload = history.map { msg ->
             ChatMessageDto(
@@ -45,6 +46,7 @@ class ChatRepository(private val chatApi: ChatApi) {
             currentNode = currentNode,
             kbNodeIds = kbNodeIds,
             kbNodeName = kbNodeName,
+            libraryId = libraryId,
         )
     }
 

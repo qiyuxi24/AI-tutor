@@ -12,7 +12,7 @@
       </template>
       <template v-else>
         <div class="kb-title">知识库</div>
-        <div class="kb-actions">
+        <div v-if="canWrite" class="kb-actions">
           <el-tooltip content="新建文件夹" placement="top">
             <button class="kb-icon-btn" @click="openCreateFolder">
               <AppIcon name="folder" :size="16" />
@@ -37,6 +37,7 @@
         ref="inlineRef"
         bare
         :doc="inlineFile"
+        :can-edit="canWrite"
         :load-text="loadInlineText"
         :save-text="saveInlineText"
         :load-raw="loadInlineRaw"
@@ -50,8 +51,8 @@
     <!-- 上传进度：串行上传+向量化是分钟级的，必须有常驻提示（ElMessage 3 秒就没了） -->
     <div v-if="uploading" class="kb-uploading">{{ uploadStatus }}</div>
 
-    <!-- 一键生成学科图谱：勾选下方文件 / 文件夹作为书籍来源 -->
-    <div class="kb-gen">
+    <!-- 一键生成学科图谱：勾选下方文件 / 文件夹作为书籍来源（仅可写角色展示） -->
+    <div v-if="canWrite" class="kb-gen">
       <el-input
         v-model="subjectInput"
         placeholder="学科名，如：数据结构"
@@ -107,7 +108,11 @@
               <AppIcon :name="data.type === 'folder' ? 'folder' : 'fileText'" :size="16" />
             </span>
             <span class="kb-node-name">{{ data.name }}</span>
-            <ItemMoreButton title="更多操作" @click="openMenuAt($event, 'kb', data)" />
+            <ItemMoreButton
+              v-if="data.type === 'file' || canWrite || canMoveLibrary"
+              title="更多操作"
+              @click="openMenuAt($event, 'kb', data)"
+            />
           </div>
         </template>
       </el-tree>
@@ -146,7 +151,7 @@
               在浏览器中打开
             </div>
           </template>
-          <template v-else>
+          <template v-else-if="canWrite">
             <div class="menu-item" @click="close(); openCreateFolder(menuNode)">
               <span class="menu-icon">
                 <AppIcon name="folderPlus" :size="14" />
@@ -160,13 +165,25 @@
               上传到此文件夹
             </div>
           </template>
-          <div class="menu-divider"></div>
-          <div class="menu-item menu-item-danger" @click="close(); confirmDelete(menuNode)">
+          <div
+            v-if="canMoveLibrary"
+            class="menu-item"
+            @click="close(); openMoveDialog(menuNode)"
+          >
             <span class="menu-icon">
-              <AppIcon name="trash" :size="14" />
+              <AppIcon name="folderInput" :size="14" />
             </span>
-            删除{{ menuNode.type === 'folder' ? '文件夹（含内容）' : '文件' }}
+            移动到其他知识库
           </div>
+          <template v-if="canWrite">
+            <div class="menu-divider"></div>
+            <div class="menu-item menu-item-danger" @click="close(); confirmDelete(menuNode)">
+              <span class="menu-icon">
+                <AppIcon name="trash" :size="14" />
+              </span>
+              删除{{ menuNode.type === 'folder' ? '文件夹（含内容）' : '文件' }}
+            </div>
+          </template>
         </template>
       </template>
     </ContextMenu>
@@ -179,6 +196,46 @@
         <el-button type="primary" :loading="creating" @click="createFolder">创建</el-button>
       </template>
     </el-dialog>
+
+    <!-- 移动到其他知识库（原生 <dialog>） -->
+    <dialog
+      ref="moveDialogRef"
+      class="kb-move-dialog"
+      closedby="any"
+      :aria-labelledby="moveTitleId"
+      @close="handleMoveDialogClose"
+    >
+      <div class="modal-header">
+        <h1 :id="moveTitleId" class="modal-title">移动到其他知识库</h1>
+        <button type="button" class="modal-close" aria-label="关闭弹窗" @click="closeMoveDialog">
+          <AppIcon name="x" :size="15" />
+        </button>
+      </div>
+      <div class="modal-body kb-move-body">
+        <p class="field-hint">
+          将「{{ movingNode?.name }}」{{ movingNode?.type === 'folder' ? '（含子目录与文件）' : '' }}移至目标自有知识库（不影响原有图谱节点）：
+        </p>
+        <div class="field">
+          <label class="field-label" for="kb-move-target">目标知识库</label>
+          <select id="kb-move-target" v-model="moveTargetLibId" class="input-default">
+            <option v-for="lib in moveTargetLibraries" :key="lib.id" :value="lib.id">
+              {{ lib.name }}{{ lib.subject ? `（${lib.subject}）` : '' }}
+            </option>
+          </select>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-secondary btn-sm" @click="closeMoveDialog">取消</button>
+        <button
+          type="button"
+          class="btn btn-primary btn-sm"
+          :disabled="!moveTargetLibId || moving"
+          @click="confirmMoveLibrary"
+        >
+          {{ moving ? '移动中…' : '确认移动' }}
+        </button>
+      </div>
+    </dialog>
   </div>
 </template>
 
@@ -208,14 +265,18 @@
  *   - **知识库独立页（pageMode）**：只发 `open-file` 事件，正文交给右侧常驻工作区。
  *     （那里右侧的屏比这里宽得多，塞进窄栏反而更差。）
  */
-import { ref, onMounted, onUnmounted, watch } from 'vue'
+import { ref, computed, onMounted, onUnmounted, watch } from 'vue'
+import { getActivePinia } from 'pinia'
 import { ElMessage } from 'element-plus'
 import { confirmAction } from '../utils/feedback'
+import { formatError } from '../utils/errorCodes.js'
+import { useModalDialog } from '../utils/useModalDialog.js'
 import {
   getKbTree,
   createKbFolder,
   uploadKbFile,
   deleteKbNode,
+  moveKbNodeToLibrary,
   getKbNodeText,
   getKbNodeRaw,
   getKbStats,
@@ -226,12 +287,21 @@ import ContextMenu from './ContextMenu.vue'
 import ItemMoreButton from './ItemMoreButton.vue'
 import { useContextMenu } from '../utils/contextMenu.js'
 import { useChatStore } from '../stores/chatStore.js'
+import { useLibraryStore } from '../stores/libraryStore.js'
 import AppIcon from './AppIcon.vue'
 
 const store = useChatStore()
+const libraryStore = getActivePinia() ? useLibraryStore() : null
+const canWrite = computed(() => (libraryStore ? libraryStore.canWrite : true))
+const moveTargetLibraries = computed(() =>
+  (libraryStore?.ownedLibraries || []).filter((l) => l.id !== libraryStore?.activeLibraryId)
+)
+const canMoveLibrary = computed(
+  () => !!libraryStore && libraryStore.isOwner && libraryStore.ownedLibraries.length >= 2
+)
 
 /* 「在图谱中显示」要切图谱视图并驱动画布高亮 —— 那是 HomeView 的职责，本组件只发意图 */
-const emit = defineEmits(['show-in-graph', 'open-file'])
+const emit = defineEmits(['show-in-graph', 'open-file', 'moved'])
 
 /**
  * pageMode：知识库独立页的左栏形态。
@@ -285,7 +355,7 @@ async function loadInlineText(doc) {
     text: data?.markdown || '',
     totalChars: data?.total_chars ?? 0,
     truncated: !!data?.truncated,
-    editable: !!data?.editable,
+    editable: canWrite.value && !!data?.editable,
   }
 }
 
@@ -496,6 +566,58 @@ async function handleGenerate() {
     await store.generateSubjectGraph(subject, nodeIds)
   } finally {
     submitting.value = false       // 释放 HTTP 层；真正的"生成中"是 store 那个
+  }
+}
+
+// ─── 移动到其他自有知识库 ───
+const moveDialogRef = ref(null)
+const moveTitleId = `kb-move-title-${Math.random().toString(36).slice(2, 8)}`
+const moveDialogVisible = ref(false)
+const movingNode = ref(null)
+const moveTargetLibId = ref('')
+const moving = ref(false)
+
+const { handleDialogClose: handleMoveDialogClose } = useModalDialog(
+  moveDialogRef,
+  () => moveDialogVisible.value,
+  () => { moveDialogVisible.value = false },
+)
+
+function openMoveDialog(node) {
+  if (!canMoveLibrary.value || !node) return
+  movingNode.value = node
+  moveTargetLibId.value = moveTargetLibraries.value[0]?.id || ''
+  moveDialogVisible.value = true
+}
+
+function closeMoveDialog() {
+  moveDialogVisible.value = false
+}
+
+async function confirmMoveLibrary() {
+  if (!movingNode.value || !moveTargetLibId.value || moving.value) return
+  moving.value = true
+  try {
+    const moved = movingNode.value
+    const { data } = await moveKbNodeToLibrary(moved.id, moveTargetLibId.value)
+    const targetName = moveTargetLibraries.value.find((l) => l.id === moveTargetLibId.value)?.name || '目标知识库'
+    ElMessage.success(`已将「${moved.name}」移动到「${targetName}」`)
+    const movedIds = Array.isArray(data?.moved_ids) && data.moved_ids.length ? data.moved_ids : [moved.id]
+    const movedSet = new Set(movedIds.map((id) => Number(id)))
+    const selectedDocs = [...(store.selection?.docs || [])]
+    for (const d of selectedDocs) {
+      if (movedSet.has(Number(d.id))) {
+        store.toggleSelectionItem('docs', { id: d.id })
+      }
+    }
+    if (inlineFile.value && movedSet.has(Number(inlineFile.value.id))) inlineFile.value = null
+    emit('moved', movedSet)
+    moveDialogVisible.value = false
+    await Promise.all([loadTree(), loadStats(), libraryStore?.fetchLibraries?.().catch(() => {})])
+  } catch (e) {
+    ElMessage.error(formatError(e, { action: '移动资料' }))
+  } finally {
+    moving.value = false
   }
 }
 
@@ -796,6 +918,35 @@ onUnmounted(() => window.removeEventListener('keydown', handleKeydown))
   font-size: var(--font-size-xs);
   color: var(--color-text-muted);
   flex-shrink: 0;
+}
+
+.kb-move-dialog {
+  margin: auto;
+  padding: 0;
+  width: min(420px, 92vw);
+  border: 1px solid var(--color-border-default);
+  border-radius: var(--radius-lg);
+  background: var(--color-bg-card);
+  color: var(--color-text-primary);
+  box-shadow: var(--shadow-popup);
+  overflow: hidden;
+}
+.kb-move-dialog[open] {
+  display: flex;
+  flex-direction: column;
+}
+.kb-move-dialog:modal {
+  overscroll-behavior: contain;
+}
+.kb-move-dialog::backdrop {
+  background: var(--color-bg-overlay);
+  overflow: hidden;
+  overscroll-behavior: contain;
+}
+.kb-move-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
 }
 
 /* Element Plus 深色适配 */

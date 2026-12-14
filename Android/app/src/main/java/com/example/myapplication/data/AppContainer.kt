@@ -9,10 +9,14 @@ import com.example.myapplication.data.chat.ChatRepository
 import com.example.myapplication.data.chat.ConversationPrefs
 import com.example.myapplication.data.chat.ConversationRepository
 import com.example.myapplication.data.chat.SharedPreferencesConversationPrefs
+import com.example.myapplication.data.library.LibraryPrefs
+import com.example.myapplication.data.library.LibraryRepository
+import com.example.myapplication.data.library.SharedPreferencesLibraryPrefs
 import com.example.myapplication.data.remote.ApiClient
 import com.example.myapplication.data.remote.AuthApi
 import com.example.myapplication.data.remote.ChatApi
 import com.example.myapplication.data.remote.ConversationApi
+import com.example.myapplication.data.remote.LibraryApi
 
 /**
  * 手写依赖容器（不用 Hilt）。
@@ -34,13 +38,25 @@ class AppContainer(context: Context) {
     /** 会话存储：加密落盘（JWT + 用户名）。 */
     val sessionStore: SessionStore by lazy { EncryptedSessionStore(appContext) }
 
+    val libraryPrefs: LibraryPrefs by lazy { SharedPreferencesLibraryPrefs(appContext) }
+
     /** 网络唯一出口。baseUrl 来自 `build.gradle.kts` 的 BuildConfig。 */
     val apiClient: ApiClient by lazy {
         ApiClient(
             baseUrl = BuildConfig.API_BASE_URL,
             sessionStore = sessionStore,
-            onUnauthorized = { authRepository.onUnauthorized() },
+            onUnauthorized = {
+                libraryRepository.clear()
+                authRepository.onUnauthorized()
+            },
+            activeLibraryIdProvider = { libraryRepository.currentLibraryId },
         )
+    }
+
+    val libraryApi: LibraryApi by lazy { LibraryApi(apiClient) }
+
+    val libraryRepository: LibraryRepository by lazy {
+        LibraryRepository(api = libraryApi, prefs = libraryPrefs)
     }
 
     val authApi: AuthApi by lazy { AuthApi(apiClient) }
@@ -61,7 +77,11 @@ class AppContainer(context: Context) {
             baseUrl = BuildConfig.API_BASE_URL,
             sessionStore = sessionStore,
             client = apiClient.httpClient,
-            onUnauthorized = { authRepository.onUnauthorized() },
+            onUnauthorized = {
+                libraryRepository.clear()
+                authRepository.onUnauthorized()
+            },
+            activeLibraryIdProvider = { libraryRepository.currentLibraryId },
         )
     }
 

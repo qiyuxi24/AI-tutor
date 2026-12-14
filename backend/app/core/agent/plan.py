@@ -24,8 +24,8 @@ from app.core.agent_tools.registry import all_specs
 from app.core.learning.session import ACTION_QUIZ, ACTION_TEACH, ACTION_WRAPUP
 
 __all__ = [
-    "TurnPlan", "LEARN_TOOLSETS", "NON_LEARN_TOOLS",
-    "plan_for_learn", "tools_for_plan", "specs_for_plan",
+    "TurnPlan", "LEARN_TOOLSETS", "NON_LEARN_TOOLS", "READ_ONLY_CHAT_TOOLS",
+    "plan_for_learn", "plan_for_read_only_chat", "tools_for_plan", "specs_for_plan",
 ]
 
 # ─── 学习模式的工具子集（白名单）──────────────────────────────────
@@ -59,6 +59,15 @@ NON_LEARN_TOOLS = frozenset({
     "add_edge", "delete_node",
     "search_resources", "collect_resources", "fetch_webpage", "download_resource",
 })
+
+# 他人知识库只读对话的显式正白名单（绝不含任何图谱/画像/测验写入工具或泄漏掌握度的快照工具；
+# 包含实际注册的 MCP 名称 mcp__websearch__web_search 以及别名 web_search）
+READ_ONLY_CHAT_TOOLS: tuple[str, ...] = (
+    "rag_search",
+    "mcp__websearch__web_search",
+    "web_search",
+    "fetch_webpage",
+)
 
 FINISH_NATURAL = "natural"        # 模型自己说完
 FINISH_STRUCTURED = "structured"  # 强制收尾时要「已知 / 未解 / 下一步」三段
@@ -96,6 +105,15 @@ def plan_for_learn(kind: str, action: str = "") -> TurnPlan | None:
     key = "learn:quiz" if action == ACTION_QUIZ else "learn:teach"
     return TurnPlan(allowed_tools=LEARN_TOOLSETS[key],
                     finish=FINISH_STRUCTURED, label=key)
+
+
+def plan_for_read_only_chat() -> TurnPlan:
+    """他人知识库只读对话的回合计划：仅下发正白名单只读工具，禁止一切写副作用。"""
+    return TurnPlan(
+        allowed_tools=READ_ONLY_CHAT_TOOLS,
+        tool_choice="auto",
+        label="chat:read_only",
+    )
 
 
 def tools_for_plan(plan: TurnPlan | None) -> list | None:

@@ -273,7 +273,8 @@ class KbManager:
 
     async def upload_and_index(self, user_id: int, filename: str, content: bytes,
                                 parent_id: Optional[int],
-                                vectorize: bool = True, asset_key: str = "") -> int:
+                                vectorize: bool = True, asset_key: str = "",
+                                library_id: Optional[str] = None) -> int:
         """
         上传文件并完成解析 + 向量化索引。
 
@@ -336,6 +337,7 @@ class KbManager:
             extract_text=text,
             file_size=len(content),
             asset_key=asset_key,
+            library_id=library_id,
         )
 
         # 分块 + 向量化 + 入库
@@ -507,11 +509,13 @@ class KbManager:
         """
         return self.data_dir / str(user_id) / "slides" / asset_key
 
-    def get_slide_path(self, user_id: int, asset_key: str, name: str) -> Optional[Path]:
-        """取讲义里的一张截图；非法键/越界/不存在返回 None。
+    def get_slide_path(self, user_id: int, asset_key: str, name: str,
+                       library_id: Optional[str] = None) -> Optional[Path]:
+        """取讲义里的一张截图；非法键/越界/不属于目标库/不存在返回 None。
 
         asset_key 与 name 都来自 URL，必须**白名单校验**后再拼路径：
         只接受 32 位十六进制的 key 与 `NNNN.jpg` 的文件名，杜绝 `../` 穿越。
+        当传入 `library_id` 时，校验该 `asset_key` 属于目标知识库，防跨库越权读取。
         """
         import re as _re
 
@@ -519,6 +523,14 @@ class KbManager:
             return None
         if not _re.fullmatch(r"\d{4}\.jpg", name or ""):
             return None
+        if library_id is not None:
+            store = self._get_store(user_id)
+            owned = store._conn.execute(
+                "SELECT 1 FROM documents WHERE asset_key = ? AND library_id = ? LIMIT 1",
+                (asset_key, library_id),
+            ).fetchone()
+            if owned is None:
+                return None
         path = self.slides_dir(user_id, asset_key) / name
         return path if path.is_file() else None
 
@@ -551,13 +563,76 @@ class KbManager:
                 shutil.rmtree(self.slides_dir(user_id, key), ignore_errors=True)
         return {"deleted_nodes": deleted_nodes, "deleted_chunks": deleted_chunks}
 
+    def delete_library_docs(self, user_id: int, library_id: str) -> dict:
+        """删除某知识库名下的全部目录/文件节点、原件、截图及检索索引。
+
+        若该用户的 kb.db 尚不存在则直接返回空统计，不凭空建目录。
+        """
+        lib = (library_id or "").strip()
+        if not lib:
+            raise ValueError("library_id 不能为空")
+        db_path = self.data_dir / str(user_id) / "kb.db"
+        if user_id not in self._stores and not db_path.exists():
+            return {"deleted_nodes": [], "deleted_chunks": 0}
+
+        store = self._get_store(user_id)
+        # 无论库内是否已有目录/文件节点，都必须同步清理归属该库的导入任务及分集
+        with store._conn:
+            task_rows = store._conn.execute(
+                "SELECT id FROM import_tasks WHERE user_id = ? AND library_id = ?",
+                (user_id, lib),
+            ).fetchall()
+            for tr in task_rows:
+                store._conn.execute("DELETE FROM import_items WHERE task_id = ?", (tr["id"],))
+            store._conn.execute(
+                "DELETE FROM import_tasks WHERE user_id = ? AND library_id = ?",
+                (user_id, lib),
+            )
+
+        rows = store._conn.execute(
+            "SELECT id, type FROM nodes WHERE user_id = ? AND library_id = ? ORDER BY id",
+            (user_id, lib),
+        ).fetchall()
+        all_ids = [int(r["id"]) for r in rows]
+        file_ids = [int(r["id"]) for r in rows if r["type"] == "file"]
+        if not all_ids:
+            return {"deleted_nodes": [], "deleted_chunks": 0}
+
+        docs = [(store.get_document(nid) or {}) for nid in file_ids]
+        raw_files = [(nid, (doc.get("file_type") or "")) for nid, doc in zip(file_ids, docs)]
+        asset_keys = [doc.get("asset_key") or "" for doc in docs]
+
+        with store._conn:
+            for nid in all_ids:
+                store._conn.execute("DELETE FROM lecture_segments WHERE doc_id = ?", (nid,))
+                store._conn.execute("DELETE FROM lectures WHERE doc_id = ?", (nid,))
+                store._conn.execute("DELETE FROM documents WHERE node_id = ?", (nid,))
+                store._conn.execute("DELETE FROM nodes WHERE id = ? AND user_id = ?", (nid, user_id))
+
+        deleted_chunks = 0
+        if file_ids:
+            vec_db = self.data_dir / str(user_id) / "rag.db"
+            if user_id in self._vec_stores or vec_db.exists():
+                deleted_chunks = self._get_vec_store(user_id).delete_docs_chunks(user_id, file_ids)
+            whoosh_dir = self.data_dir / str(user_id) / "whoosh_index"
+            if user_id in self._sparse or whoosh_dir.exists():
+                self._get_sparse(user_id).delete_chunks(file_ids, raise_on_error=True)
+        for nid, ext in raw_files:
+            if ext:
+                self._raw_path(user_id, nid, ext).unlink(missing_ok=True)
+        for key in asset_keys:
+            if key:
+                shutil.rmtree(self.slides_dir(user_id, key), ignore_errors=True)
+        return {"deleted_nodes": all_ids, "deleted_chunks": deleted_chunks}
+
     # ────────────────────────────────────────────
     #  检索
     # ────────────────────────────────────────────
 
     async def search(self, user_id: int, query: str,
                      node_ids: list[int] | None = None,
-                     top_k: int = 5) -> list[dict]:
+                     top_k: int = 5,
+                     unscoped: Optional[bool] = None) -> list[dict]:
         """
         在指定目录范围（文件节点列表）内混合检索（向量 + whoosh BM25，宽召回 + 加权融合）。
 
@@ -633,8 +708,8 @@ class KbManager:
         # 不限范围时**加严**（2026-11-15）：没选任何资料时最怕"动不动把整个知识库翻一遍"，
         # 一个常见 bigram 的词面命中就能带出一堆无关片段塞进提示词。用户显式选了范围则
         # 不加严 —— 那是他自己圈定的资料，宁多勿漏（范围内本来就没几条）。
-        unscoped = node_ids is None
-        if unscoped:
+        is_unscoped = (node_ids is None) if unscoped is None else bool(unscoped)
+        if is_unscoped:
             # BM25 用相对阈值（见 UNSCOPED_BM25_REL_RATIO 注释：绝对阈值分不开噪声）
             bm25_ok = _top_relative_ids(sparse_results, UNSCOPED_BM25_REL_RATIO)
             vec_min = UNSCOPED_MIN_SCORE
@@ -786,14 +861,18 @@ class KbManager:
     #  目录 & 信息
     # ────────────────────────────────────────────
 
-    def build_tree(self, user_id: int) -> list[dict]:
-        """返回目录树（嵌套结构）"""
-        return self._get_store(user_id).build_tree(user_id)
+    def build_tree(self, user_id: int, library_id: Optional[str] = None) -> list[dict]:
+        """返回目录树（嵌套结构；传 library_id 时按库过滤）"""
+        return self._get_store(user_id).build_tree(user_id, library_id=library_id)
 
-    def create_folder(self, user_id: int, name: str, parent_id: Optional[int]) -> int:
-        return self._get_store(user_id).create_folder(user_id, name, parent_id)
+    def create_folder(self, user_id: int, name: str, parent_id: Optional[int],
+                      library_id: Optional[str] = None) -> int:
+        return self._get_store(user_id).create_folder(
+            user_id, name, parent_id, library_id=library_id
+        )
 
-    def ensure_child(self, user_id: int, parent_id: Optional[int], name: str) -> int:
+    def ensure_child(self, user_id: int, parent_id: Optional[int], name: str,
+                     library_id: Optional[str] = None) -> int:
         """在 `parent_id` 下定位/创建**同名子文件夹**，已存在就复用（返回其 ID）。
 
         为什么要有这一层（而不只用 `ensure_folder` 从根拼路径）：视频导入的收纳是
@@ -802,12 +881,13 @@ class KbManager:
         按 parent 定位才是真正的"就位"。
         """
         store = self._get_store(user_id)
-        for child in store.get_children(user_id, parent_id):
+        for child in store.get_children(user_id, parent_id, library_id=library_id):
             if child["type"] == "folder" and child["name"] == name:
                 return child["id"]
-        return store.create_folder(user_id, name, parent_id)
+        return store.create_folder(user_id, name, parent_id, library_id=library_id)
 
-    def ensure_folder(self, user_id: int, parts: list[str]) -> int:
+    def ensure_folder(self, user_id: int, parts: list[str],
+                      library_id: Optional[str] = None) -> int:
         """
         从根目录按 parts 逐级定位文件夹，不存在则创建，返回末级节点 ID。
 
@@ -815,13 +895,53 @@ class KbManager:
         """
         parent: Optional[int] = None
         for name in parts:
-            parent = self.ensure_child(user_id, parent, name)
+            parent = self.ensure_child(user_id, parent, name, library_id=library_id)
         return parent
 
     def collect_files(self, user_id: int, node_id: int,
-                      max_depth: Optional[int] = None) -> list[int]:
-        """收集目录范围下的所有文件节点 ID（递归，可选深度限制）"""
-        return self._get_store(user_id).collect_descendant_files(user_id, node_id, max_depth)
+                      max_depth: Optional[int] = None,
+                      library_id: Optional[str] = None) -> list[int]:
+        """收集目录范围下的所有文件节点 ID（递归，可选深度与库限制）"""
+        return self._get_store(user_id).collect_descendant_files(
+            user_id, node_id, max_depth, library_id=library_id
+        )
+
+    def list_library_file_ids(self, user_id: int, library_id: str) -> list[int]:
+        """列出某知识库名下的全部文件节点 ID（kb.db 不存在时返回 [] 不建空文件）。"""
+        db_path = self.data_dir / str(user_id) / "kb.db"
+        if user_id not in self._stores and not db_path.exists():
+            return []
+        return self._get_store(user_id).list_library_file_ids(user_id, library_id)
+
+    def list_libraries_file_ids(self, user_id: int, library_ids: list[str]) -> list[int]:
+        """列出多个知识库下的全部文件节点 ID（kb.db 不存在或 library_ids 为空返回 []）。"""
+        if not library_ids:
+            return []
+        db_path = self.data_dir / str(user_id) / "kb.db"
+        if user_id not in self._stores and not db_path.exists():
+            return []
+        return self._get_store(user_id).list_libraries_file_ids(user_id, library_ids)
+
+    def file_library_map(self, user_id: int, file_ids: list[int]) -> dict[int, str]:
+        """批量反查文件所属 library_id（kb.db 不存在或 file_ids 为空返回 {}）。"""
+        if not file_ids:
+            return {}
+        db_path = self.data_dir / str(user_id) / "kb.db"
+        if user_id not in self._stores and not db_path.exists():
+            return {}
+        return self._get_store(user_id).file_library_map(user_id, file_ids)
+
+    def move_subtree_to_library(
+        self,
+        user_id: int,
+        node_id: int,
+        target_library_id: str,
+        target_parent_id: Optional[int] = None,
+    ) -> list[int]:
+        """将自有资料/文件夹子树移动到同一用户的目标知识库。"""
+        return self._get_store(user_id).move_subtree_to_library(
+            user_id, node_id, target_library_id, target_parent_id=target_parent_id
+        )
 
     def allowed_node_ids(self, user_id: int, mode: str = "personal") -> Optional[list[int]]:
         """
@@ -864,23 +984,61 @@ class KbManager:
                 files.update(store.collect_descendant_files(user_id, node["id"]))
         return sorted(files)
 
-    def has_indexed_content(self, user_id: int) -> bool:
+    def has_indexed_content(
+        self, user_id: int, library_ids: Optional[list[str]] = None
+    ) -> bool:
         """
-        该用户是否有**可检索的已索引分块**（只读探测，不建目录、不建表、不写任何东西）。
-
-        用途：检索源自证可用性（`KbRagSource.should_query`）。"知识库源要不要参与检索"
-        应由"有没有数据"决定，而不是由调用方传了哪些参数决定 —— 后者曾让 chat 侧与
-        rag_search 侧各写一份开关逻辑、两处都错，上传的资料静默不可达。
-
-        零副作用是硬要求：`_get_vec_store()` 会创建 per-user 库文件，若在这里用它会
-        给每个从未用过知识库的用户凭空建库。
+        该用户（可选限定在 `library_ids` 内）是否有**可检索的已索引分块**
+        （只读探测，不建目录、不建表、不写任何东西）。
         """
         rag_db = self.data_dir / str(user_id) / "rag.db"
         if not rag_db.exists():
             return False
+        if library_ids is not None:
+            libs = list(dict.fromkeys(str(lid).strip() for lid in library_ids if str(lid).strip()))
+            if not libs:
+                return False
+            kb_db = self.data_dir / str(user_id) / "kb.db"
+            if not kb_db.exists():
+                return False
+            try:
+                file_ids: list[int] = []
+                kb_conn = sqlite3.connect(f"{kb_db.as_uri()}?mode=ro", uri=True)
+                try:
+                    for i in range(0, len(libs), 500):
+                        batch = libs[i:i + 500]
+                        marks = ",".join("?" * len(batch))
+                        rows = kb_conn.execute(
+                            f"SELECT id FROM nodes WHERE user_id = ? AND type = 'file'"
+                            f" AND library_id IN ({marks})",
+                            (user_id, *batch),
+                        ).fetchall()
+                        file_ids.extend(int(r[0]) for r in rows)
+                finally:
+                    kb_conn.close()
+                if not file_ids:
+                    return False
+                rag_conn = sqlite3.connect(f"{rag_db.as_uri()}?mode=ro", uri=True)
+                try:
+                    for i in range(0, len(file_ids), 500):
+                        batch = file_ids[i:i + 500]
+                        marks = ",".join("?" * len(batch))
+                        hit = rag_conn.execute(
+                            f"SELECT 1 FROM doc_chunks WHERE user_id = ?"
+                            f" AND node_id IN ({marks}) LIMIT 1",
+                            (user_id, *batch),
+                        ).fetchone()
+                        if hit is not None:
+                            return True
+                    return False
+                finally:
+                    rag_conn.close()
+            except sqlite3.Error:
+                return False
+
         try:
             # 只读 URI：库不存在/表不存在/被占用都退化为"没有内容"，绝不抛错影响主对话
-            conn = sqlite3.connect(f"file:{rag_db}?mode=ro", uri=True)
+            conn = sqlite3.connect(f"{rag_db.as_uri()}?mode=ro", uri=True)
             try:
                 return conn.execute(
                     "SELECT 1 FROM doc_chunks LIMIT 1"
@@ -890,8 +1048,9 @@ class KbManager:
         except sqlite3.Error:
             return False
 
-    def get_node(self, user_id: int, node_id: int) -> Optional[dict]:
-        return self._get_store(user_id).get_node(node_id)
+    def get_node(self, user_id: int, node_id: int,
+                 library_id: Optional[str] = None) -> Optional[dict]:
+        return self._get_store(user_id).get_node(node_id, library_id=library_id)
 
     def get_document_text(self, user_id: int, node_id: int) -> str:
         """
@@ -937,12 +1096,27 @@ class KbManager:
                 "chars": len(text),
             }
 
-    def stats(self, user_id: int) -> dict:
+    def stats(self, user_id: int, library_id: Optional[str] = None) -> dict:
         store = self._get_store(user_id)
         vec_store = self._get_vec_store(user_id)
-        tree = store.build_tree(user_id)
+        tree = store.build_tree(user_id, library_id=library_id)
         # 统计文件数
         file_count = _count_files(tree)
+        if library_id is not None:
+            file_ids = store.list_library_file_ids(user_id, library_id)
+            if file_ids:
+                marks = ",".join("?" * len(file_ids))
+                chunks = vec_store._conn.execute(
+                    f"SELECT COUNT(*) FROM doc_chunks WHERE user_id = ? AND node_id IN ({marks})",
+                    (user_id, *file_ids),
+                ).fetchone()[0]
+            else:
+                chunks = 0
+            return {
+                "files": file_count,
+                "chunks": chunks,
+                "sparse_chunks": chunks,
+            }
         return {
             "files": file_count,
             "chunks": vec_store.count(user_id),

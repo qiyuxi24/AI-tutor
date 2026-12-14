@@ -37,11 +37,12 @@ __all__ = [
 ]
 
 
-def load_candidates(user_id: int, graph_node_id: str) -> list[CandidatePoint] | None:
+def load_candidates(user_id: int, graph_node_id: str,
+                    library_id: str | None = None) -> list[CandidatePoint] | None:
     """读图谱节点的小节与正文，构造候选考点。
 
     返回:
-        候选考点列表；节点不存在 / 未指定 / 读取失败 → **None**
+        候选考点列表；节点不存在 / 未指定 / 不属于目标库 / 读取失败 → **None**
         （None 与"空列表"语义不同：None = 没有锚点，空列表 = 有锚点但没内容）
     """
     if not (graph_node_id or "").strip():
@@ -49,7 +50,11 @@ def load_candidates(user_id: int, graph_node_id: str) -> list[CandidatePoint] | 
     try:
         from app.core.knowledge_graph import KnowledgeGraph
 
-        kg = KnowledgeGraph(user_id=user_id)
+        kg = (
+            KnowledgeGraph(user_id=user_id, library_id=library_id)
+            if library_id is not None
+            else KnowledgeGraph(user_id=user_id)
+        )
         try:
             node = kg.get_node(graph_node_id)
             if node is None:
@@ -76,6 +81,7 @@ def load_candidates(user_id: int, graph_node_id: str) -> list[CandidatePoint] | 
 def plan_for_node(*, user_id: int, graph_node_id: str,
                   plan: list[PlanRow] | None, difficulty: str = "medium",
                   only_cover_keys: list[str] | None = None,
+                  library_id: str | None = None,
                   ) -> tuple[Blueprint | None, CountBudget | None, list[CandidatePoint] | None]:
     """一次读出：候选考点 + 题量预算 + 蓝图。
 
@@ -97,7 +103,7 @@ def plan_for_node(*, user_id: int, graph_node_id: str,
       · 过滤后只剩一个考点而 plan 要好几道 → `allocate` 会如实报 `shortfall`，
         调用方照常按 strict 决定交付与否。**不在这里偷偷放宽**。
     """
-    cands = load_candidates(user_id, graph_node_id)
+    cands = load_candidates(user_id, graph_node_id, library_id=library_id)
     if cands is None:
         return None, None, None
 

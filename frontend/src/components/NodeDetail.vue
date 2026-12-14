@@ -35,9 +35,19 @@
  */
 
 import { ref, computed, watch, onMounted, onUnmounted } from 'vue'
+import { getActivePinia } from 'pinia'
 // ★ 保存操作由父组件通过 Store 处理；此处只读小节正文/试题列表与触发生成（走 kb.js 封装，不裸调 apiClient）
-import { fetchNodeSection, fetchNodeQuizzes, generateSectionQuiz, saveNodeSection, updateSectionLearn } from '../api/kb.js'
+import { fetchNodeDetail, fetchNodeSection, fetchNodeQuizzes, generateSectionQuiz, saveNodeSection, updateSectionLearn } from '../api/kb.js'
+import {
+  acquireNodeLock,
+  getNodeLock,
+  makeIdempotencyKey,
+  releaseNodeLock,
+  releaseNodeLockKeepalive,
+} from '../api/libraries.js'
+import { useLibraryStore } from '../stores/libraryStore.js'
 import { formatError } from '../utils/errorCodes.js'
+import { confirmAction, notifyError, notifySuccess, notifyWarning } from '../utils/feedback.js'
 import { useDetailPrefs } from '../utils/detailPrefs.js'
 import DocWorkspace from './DocWorkspace.vue'
 import VideoSourceCard from './VideoSourceCard.vue'
@@ -52,7 +62,319 @@ const props = defineProps({
   sourceDocId: { type: [Number, String], default: null },
 })
 
-const emit = defineEmits(['close', 'refresh', 'save-content', 'open-quiz', 'go-learn', 'open-lecture'])
+const emit = defineEmits(['close', 'refresh', 'save-content', 'open-quiz', 'go-learn', 'open-lecture', 'forked'])
+
+const libraryStore = getActivePinia() ? useLibraryStore() : null
+const canWrite = computed(() => (libraryStore ? libraryStore.canWrite : true))
+const canStudy = computed(() => (libraryStore ? libraryStore.canStudy : true))
+const isOwner = computed(() => (libraryStore ? libraryStore.isOwner : true))
+
+function currentUserId() {
+  try {
+    const raw = typeof localStorage !== 'undefined' ? localStorage.getItem('ai_tutor_user') : null
+    return raw ? JSON.parse(raw)?.id ?? null : null
+  } catch {
+    return null
+  }
+}
+
+// ─── 节点版本号、署名与乐观并发冲突态 ───
+const currentVersion = ref(1)
+const localAttribution = ref({ created_by_name: '', updated_by_name: '' })
+const versionConflict = ref(false)
+const versionConflictMsg = ref('')
+const evictedDraft = ref('')
+const forkingForStudy = ref(false)
+
+const displayVersion = computed(() => currentVersion.value || props.nodeInfo?.version || 1)
+const displayCreatedBy = computed(
+  () => localAttribution.value.created_by_name || props.nodeInfo?.created_by_name || ''
+)
+const displayUpdatedBy = computed(
+  () => localAttribution.value.updated_by_name || props.nodeInfo?.updated_by_name || ''
+)
+
+// ─── 节点编辑锁（进入编辑抢锁、45s 心跳、5min 无操作停心跳、lock_token 释锁、pagehide keepalive）───
+const HEARTBEAT_MS = 45_000
+const IDLE_TIMEOUT_MS = 5 * 60 * 1000
+const myLockToken = ref('')
+const myLockNodeId = ref('')
+const myLockLibraryId = ref('')
+const forceUnlocking = ref(false)
+let heartbeatTimer = null
+let lastActivityAt = 0
+let unloadBound = false
+let unregisterSwitchGuard = null
+
+function isWorkspaceEditing() {
+  const v = workspaceRef.value?.isEditing
+  if (typeof v === 'object' && v !== null && 'value' in v) return Boolean(v.value)
+  return Boolean(v)
+}
+
+const activeLock = computed(() => {
+  const id = props.nodeInfo?.id
+  if (!id) return null
+  // libraryStore 为唯一锁真源：避免释锁/TTL 清空后回落陈旧的 props.nodeInfo.lock 导致横幅粘死
+  if (libraryStore) {
+    return libraryStore.nodeLocks[id] || null
+  }
+  return props.nodeInfo?.lock?.locked ? props.nodeInfo.lock : null
+})
+
+const isMyLock = computed(() => {
+  const lk = activeLock.value
+  if (!lk?.locked) return false
+  if (myLockToken.value && myLockNodeId.value === props.nodeInfo?.id) return true
+  if (lk.is_mine) return true
+  const uid = currentUserId()
+  return uid != null && lk.holder_id != null && Number(lk.holder_id) === Number(uid)
+})
+
+const lockedByOther = computed(() => !!activeLock.value?.locked && !isMyLock.value)
+const lockReadonlyReason = computed(() => {
+  if (!lockedByOther.value) return ''
+  const who = activeLock.value?.holder_name || '其他协作者'
+  return `${who} 正在编辑此节点`
+})
+
+function syncLockToStore(lockData) {
+  if (!libraryStore || !lockData || !props.nodeInfo?.id) return
+  libraryStore.applyLockEvent({
+    ...lockData,
+    node_id: lockData.node_id || props.nodeInfo.id,
+    library_id: lockData.library_id || libraryStore.activeLibraryId,
+  })
+}
+
+function stopHeartbeat() {
+  if (heartbeatTimer) {
+    clearInterval(heartbeatTimer)
+    heartbeatTimer = null
+  }
+}
+
+function handleUnloadRelease() {
+  const nid = myLockNodeId.value
+  const tok = myLockToken.value
+  const libId = myLockLibraryId.value || libraryStore?.activeLibraryId || ''
+  if (!nid || !tok) return
+  // 一次性消费：防止 beforeunload + pagehide 成对触发发出双 DELETE
+  myLockToken.value = ''
+  myLockNodeId.value = ''
+  myLockLibraryId.value = ''
+  stopHeartbeat()
+  releaseNodeLockKeepalive(nid, tok, libId)
+}
+
+function bindUnloadListeners() {
+  if (unloadBound || typeof window === 'undefined') return
+  window.addEventListener('pagehide', handleUnloadRelease)
+  window.addEventListener('beforeunload', handleUnloadRelease)
+  unloadBound = true
+}
+
+function unbindUnloadListeners() {
+  if (!unloadBound || typeof window === 'undefined') return
+  window.removeEventListener('pagehide', handleUnloadRelease)
+  window.removeEventListener('beforeunload', handleUnloadRelease)
+  unloadBound = false
+}
+
+function startHeartbeat() {
+  stopHeartbeat()
+  lastActivityAt = Date.now()
+  bindUnloadListeners()
+  heartbeatTimer = setInterval(async () => {
+    if (!myLockToken.value || !myLockNodeId.value) {
+      stopHeartbeat()
+      return
+    }
+    if (Date.now() - lastActivityAt >= IDLE_TIMEOUT_MS) {
+      stopHeartbeat()
+      notifyWarning('已超过 5 分钟无输入，编辑锁心跳已暂停，请保存或重新进入编辑')
+      return
+    }
+    try {
+      const secId = hasSections.value && activeSectionId.value !== LEGACY_DOC.id
+        ? activeSectionId.value
+        : ''
+      const lockOpts = myLockLibraryId.value ? { libraryId: myLockLibraryId.value } : undefined
+      const { data } = await acquireNodeLock(myLockNodeId.value, {
+        section_id: secId,
+        lock_token: myLockToken.value,
+      }, lockOpts)
+      if (data) syncLockToStore({ ...data, is_mine: true })
+    } catch {
+      stopHeartbeat()
+      myLockToken.value = ''
+      myLockNodeId.value = ''
+      myLockLibraryId.value = ''
+      unbindUnloadListeners()
+      notifyWarning('编辑锁续约失败或已被释放，保存前请注意版本冲突')
+    }
+  }, HEARTBEAT_MS)
+}
+
+function noteEditActivity() {
+  lastActivityAt = Date.now()
+}
+
+async function releaseMyLock() {
+  stopHeartbeat()
+  unbindUnloadListeners()
+  const nid = myLockNodeId.value
+  const tok = myLockToken.value
+  const libId = myLockLibraryId.value
+  myLockNodeId.value = ''
+  myLockToken.value = ''
+  myLockLibraryId.value = ''
+  if (!nid || !tok) return
+  try {
+    await releaseNodeLock(nid, tok, libId ? { libraryId: libId } : undefined)
+  } catch {
+    // 锁可能已过期或被强释，忽略释锁异常
+  }
+  libraryStore?.applyLockEvent({
+    node_id: nid,
+    library_id: libId || libraryStore.activeLibraryId,
+    locked: false,
+  })
+}
+
+async function handleBeforeEdit(doc) {
+  if (!canWrite.value) return false
+  const nodeId = doc?.nodeId || props.nodeInfo?.id
+  if (!nodeId) return false
+  const secId = doc?.legacy ? '' : (doc?.sectionId || '')
+  try {
+    const payload = { section_id: secId }
+    if (myLockToken.value && myLockNodeId.value === nodeId) {
+      payload.lock_token = myLockToken.value
+    }
+    const { data } = await acquireNodeLock(nodeId, payload)
+    myLockToken.value = data?.lock_token || myLockToken.value
+    myLockNodeId.value = nodeId
+    myLockLibraryId.value = data?.library_id || libraryStore?.activeLibraryId || ''
+    versionConflict.value = false
+    versionConflictMsg.value = ''
+    evictedDraft.value = ''
+    if (data) syncLockToStore({ ...data, is_mine: true })
+    startHeartbeat()
+    return true
+  } catch (e) {
+    const status = e?.response?.status
+    const detail = String(e?.response?.data?.detail || '')
+    if (status === 409 || detail.includes('E-LIB-008')) {
+      const m = detail.match(/正由\s*([^\s（(]+)\s*编辑中/)
+      if (m) {
+        syncLockToStore({
+          locked: true,
+          node_id: nodeId,
+          holder_name: m[1],
+          ttl_seconds: 120,
+          is_mine: false,
+        })
+      }
+      try {
+        const { data: lockInfo } = await getNodeLock(nodeId)
+        if (lockInfo?.locked) syncLockToStore(lockInfo)
+      } catch {
+        // 已用错误文本兜底
+      }
+      return false
+    }
+    notifyError(formatError(e, { action: '获取编辑锁' }))
+    return false
+  }
+}
+
+async function handleEditEnd({ reason } = {}) {
+  if (reason === 'doc-change' && myLockToken.value && myLockNodeId.value === props.nodeInfo?.id) {
+    // 同节点切换小节：原地续约更新 section_id 不断锁（显式携带建锁时的 libraryId）
+    const secId = hasSections.value && activeSectionId.value !== LEGACY_DOC.id
+      ? activeSectionId.value
+      : ''
+    const lockOpts = myLockLibraryId.value ? { libraryId: myLockLibraryId.value } : undefined
+    try {
+      const { data } = await acquireNodeLock(myLockNodeId.value, {
+        section_id: secId,
+        lock_token: myLockToken.value,
+      }, lockOpts)
+      if (data) syncLockToStore({ ...data, is_mine: true })
+    } catch {
+      await releaseMyLock()
+    }
+    return
+  }
+  await releaseMyLock()
+}
+
+async function handleForceUnlock() {
+  const nodeId = props.nodeInfo?.id
+  if (!nodeId || !isOwner.value || forceUnlocking.value) return
+  const who = activeLock.value?.holder_name || '当前持锁人'
+  const ok = await confirmAction(`确定强制解除「${who}」对此节点的编辑锁吗？`)
+  if (!ok) return
+  forceUnlocking.value = true
+  try {
+    await releaseNodeLock(nodeId)
+    libraryStore?.applyLockEvent({
+      node_id: nodeId,
+      library_id: libraryStore.activeLibraryId,
+      locked: false,
+      reason: 'force_released',
+    })
+    notifySuccess('已强制解除编辑锁')
+  } catch (e) {
+    notifyError(formatError(e, { action: '强制解锁' }))
+  } finally {
+    forceUnlocking.value = false
+  }
+}
+
+async function handleForkForStudy() {
+  const libId = libraryStore?.activeLibraryId
+  if (!libId || forkingForStudy.value) return
+  forkingForStudy.value = true
+  const idemKey = makeIdempotencyKey('fork')
+  try {
+    const res = await libraryStore.forkAndSwitch(libId, {}, idemKey)
+    notifySuccess(`已 Fork 为「${res?.library?.name || '我的知识库'}」，现在可以开始学习`)
+    emit('forked', res?.library)
+    emit('close')
+  } catch (e) {
+    notifyError(formatError(e, { action: 'Fork 知识库' }))
+  } finally {
+    forkingForStudy.value = false
+  }
+}
+
+function isVersionConflictError(err) {
+  const status = err?.response?.status
+  const detail = String(err?.response?.data?.detail || err?.message || '')
+  return status === 409 && detail.includes('E-LIB-009')
+}
+
+async function handleRefreshLatest(reloadFn) {
+  versionConflict.value = false
+  versionConflictMsg.value = ''
+  if (typeof reloadFn === 'function') {
+    await reloadFn({ keepEditing: false })
+  } else {
+    await workspaceRef.value?.reloadLatest?.({ keepEditing: false })
+  }
+  emit('refresh')
+}
+
+async function copyConflictDraft(draft) {
+  try {
+    await navigator.clipboard.writeText(draft || '')
+    notifySuccess('已复制当前草稿到剪贴板')
+  } catch {
+    notifyWarning('复制失败，请手动选中编辑器内文字复制')
+  }
+}
 
 /** 全屏：把模态撑满视口（阅读长讲义/写长文时的唯一诉求，不换路由也不换组件） */
 const fullscreen = ref(false)
@@ -95,39 +417,99 @@ const wsDoc = computed(() => {
   }
 })
 
-/** 读正文：小节走 GET .../section/{sid}（懒加载，点开哪节读哪节）；老节点直接用详情里的 content */
+/** 读正文：小节走 GET .../section/{sid}；老单 MD 在编辑/刷新时走 GET .../node/{id} 拉最新正文与版本号 */
 async function wsLoadText(doc) {
   if (doc.legacy) {
-    return { text: props.nodeInfo?.content || '', editable: true }
+    if (doc.refresh || doc.full) {
+      const { data } = await fetchNodeDetail(doc.nodeId)
+      if (data?.version != null) currentVersion.value = data.version
+      if (data?.created_by_name || data?.updated_by_name) {
+        localAttribution.value = {
+          created_by_name: data.created_by_name || localAttribution.value.created_by_name,
+          updated_by_name: data.updated_by_name || localAttribution.value.updated_by_name,
+        }
+      }
+      if (data?.lock) {
+        const holdingSelf = !!myLockToken.value && myLockNodeId.value === doc.nodeId
+        if (!holdingSelf || (data.lock.locked && !data.lock.is_mine)) {
+          syncLockToStore(data.lock)
+        }
+      }
+      return { text: data?.content ?? '', editable: canWrite.value }
+    }
+    if (props.nodeInfo?.version != null) currentVersion.value = props.nodeInfo.version
+    if (props.nodeInfo?.lock) {
+      const holdingSelf = !!myLockToken.value && myLockNodeId.value === doc.nodeId
+      if (!holdingSelf || (props.nodeInfo.lock.locked && !props.nodeInfo.lock.is_mine)) {
+        syncLockToStore(props.nodeInfo.lock)
+      }
+    }
+    return { text: props.nodeInfo?.content || '', editable: canWrite.value }
   }
   const { data } = await fetchNodeSection(doc.nodeId, doc.sectionId)
+  if (data?.version != null) currentVersion.value = data.version
+  if (data?.created_by_name || data?.updated_by_name) {
+    localAttribution.value = {
+      created_by_name: data.created_by_name || localAttribution.value.created_by_name,
+      updated_by_name: data.updated_by_name || localAttribution.value.updated_by_name,
+    }
+  }
+  if (data?.lock) {
+    // 进入编辑拉取全文时已持有本节点锁，不被并发/陈旧的 locked:false 响应覆盖
+    const holdingSelf = !!myLockToken.value && myLockNodeId.value === doc.nodeId
+    if (!holdingSelf || (data.lock.locked && !data.lock.is_mine)) {
+      syncLockToStore(data.lock)
+    }
+  }
   return {
     text: data?.content || '',
-    // 小节一律可编辑（后端 write_section 无格式限制，正文就是这节 MD 全文）
-    editable: true,
+    // 小节写权限受库角色门控（canWrite）
+    editable: canWrite.value,
   }
 }
 
 /**
- * 存正文。
- * · 小节：直接 PUT 该节（写库 + 标 filled + 重索引都在后端一次做完），成功后通知父级刷新；
- * · 老节点：仍走 emit('save-content') —— 父组件经 Store 保存并刷新图谱，这条链路没变。
- * 失败**必须抛**：DocWorkspace 靠捕获异常把 detail 显示在编辑区。
+ * 存正文（透传 expected_version 乐观并发校验；遇 409 [E-LIB-009] 保草稿并触发刷新横幅）。
  */
 async function wsSaveText(doc, text) {
-  if (doc.legacy) {
-    await new Promise((resolve, reject) => {
-      emit('save-content', {
-        nodeId: doc.nodeId,
-        content: text,
-        onResult: (error) => (error ? reject(new Error(error)) : resolve()),
+  const expectedVersion = currentVersion.value
+  try {
+    if (doc.legacy) {
+      const saved = await new Promise((resolve, reject) => {
+        emit('save-content', {
+          nodeId: doc.nodeId,
+          content: text,
+          expectedVersion,
+          onResult: (error, data) => {
+            if (error) reject(typeof error === 'string' ? new Error(error) : error)
+            else resolve(data)
+          },
+        })
       })
-    })
-    return
+      if (saved?.version != null) currentVersion.value = saved.version
+      if (saved?.updated_by_name) {
+        localAttribution.value = { ...localAttribution.value, updated_by_name: saved.updated_by_name }
+      }
+      versionConflict.value = false
+      versionConflictMsg.value = ''
+      return
+    }
+    const { data } = await saveNodeSection(doc.nodeId, doc.sectionId, text, expectedVersion)
+    if (data?.version != null) currentVersion.value = data.version
+    if (data?.updated_by_name) {
+      localAttribution.value = { ...localAttribution.value, updated_by_name: data.updated_by_name }
+    }
+    versionConflict.value = false
+    versionConflictMsg.value = ''
+    // 节点详情的 updated_at / content_status 变了 → 让父级重拉（图谱与看板跟着新）
+    emit('refresh')
+  } catch (e) {
+    if (isVersionConflictError(e)) {
+      versionConflict.value = true
+      versionConflictMsg.value = e?.response?.data?.detail || '节点已被他人更新，点击刷新最新内容'
+    }
+    throw e
   }
-  await saveNodeSection(doc.nodeId, doc.sectionId, text)
-  // 节点详情的 updated_at / content_status 变了 → 让父级重拉（图谱与看板跟着新）
-  emit('refresh')
 }
 
 /* 试题分组：与小节同侧边栏，懒加载（打开节点详情时请求一次；任意节点都展示） */
@@ -360,7 +742,25 @@ const panelStyle = computed(() => {
 watch(() => props.nodeInfo, (val, old) => {
   if (!val) return
   const sameNode = old && old.id === val.id
-  if (!sameNode) fullscreen.value = false
+  if (!sameNode) {
+    if (myLockNodeId.value && myLockNodeId.value !== val.id) releaseMyLock()
+    fullscreen.value = false
+    versionConflict.value = false
+    versionConflictMsg.value = ''
+    evictedDraft.value = ''
+  }
+
+  currentVersion.value = val.version ?? 1
+  localAttribution.value = {
+    created_by_name: val.created_by_name || '',
+    updated_by_name: val.updated_by_name || '',
+  }
+  if (val.lock) {
+    const holdingSelf = !!myLockToken.value && myLockNodeId.value === val.id
+    if (!holdingSelf || (val.lock.locked && !val.lock.is_mine)) {
+      syncLockToStore(val.lock)
+    }
+  }
 
   // 试题分组：换节点才重置并重拉（同节点刷新不动，免得每次保存都闪一下）
   if (!sameNode) {
@@ -386,7 +786,42 @@ watch(() => props.nodeInfo, (val, old) => {
   if (hit) activeSectionId.value = hit.id
   else if (ids.length) activeSectionId.value = ids[0]
   else activeSectionId.value = ''
+}, { immediate: true })
+
+// 弹窗关闭时立即释放所持编辑锁
+watch(() => props.visible, (vis) => {
+  if (!vis) {
+    versionConflict.value = false
+    versionConflictMsg.value = ''
+    evictedDraft.value = ''
+    releaseMyLock()
+  }
 })
+
+// 若我的锁被所有者通过 SSE 强释：停止心跳、真正退出编辑态，并用可关闭横幅保留草稿供复制恢复
+watch(activeLock, (lk) => {
+  if (!myLockToken.value || myLockNodeId.value !== props.nodeInfo?.id) return
+  if (!lk?.locked || (lk.holder_id != null && !isMyLock.value)) {
+    const editingNow = isWorkspaceEditing()
+    const draft = editingNow ? (workspaceRef.value?.getDraft?.() || '') : ''
+    stopHeartbeat()
+    unbindUnloadListeners()
+    myLockToken.value = ''
+    myLockNodeId.value = ''
+    myLockLibraryId.value = ''
+    if (editingNow) {
+      evictedDraft.value = draft
+      notifyWarning('你的编辑锁已被释放，已为你保留草稿')
+      workspaceRef.value?.forceExitEdit?.({ preserveDraft: true })
+    }
+  }
+})
+
+function requestClose() {
+  if (workspaceRef.value?.canLeave?.() === false) return
+  releaseMyLock()
+  emit('close')
+}
 
 // 弹窗开着时在图谱里换了一份高亮资料 → 直接跳到该资料的第一个小节
 watch(() => props.sourceDocId, () => {
@@ -405,30 +840,63 @@ function handleKeydown(e) {
     fullscreen.value = false
     return
   }
-  emit('close')
+  requestClose()
 }
-onMounted(() => window.addEventListener('keydown', handleKeydown))
-onUnmounted(() => window.removeEventListener('keydown', handleKeydown))
+onMounted(() => {
+  window.addEventListener('keydown', handleKeydown)
+  if (libraryStore?.registerBeforeSwitchGuard) {
+    unregisterSwitchGuard = libraryStore.registerBeforeSwitchGuard(async () => {
+      if (!props.visible) return true
+      if (workspaceRef.value?.canLeave?.() === false) return false
+      await releaseMyLock()
+      return true
+    })
+  }
+})
+onUnmounted(() => {
+  window.removeEventListener('keydown', handleKeydown)
+  unregisterSwitchGuard?.()
+  unregisterSwitchGuard = null
+  releaseMyLock()
+})
 
 /* 掌握程度不再由节点详情手动调整：主信号是出题判分（grade_answer） */
 </script>
 
 <template>
   <Transition name="modal">
-    <div v-if="visible && nodeInfo" class="modal-overlay" @click.self="emit('close')">
+    <div v-if="visible && nodeInfo" class="modal-overlay" @click.self="requestClose">
       <div class="modal-panel" :style="panelStyle">
         <!-- 顶部栏 -->
         <div class="modal-header">
-          <h2 class="modal-title">{{ nodeInfo.name }}</h2>
+          <div class="nd-title-wrap">
+            <h2 class="modal-title">{{ nodeInfo.name }}</h2>
+            <div class="nd-attrib">
+              <span class="nd-version-pill">v{{ displayVersion }}</span>
+              <span v-if="displayCreatedBy" class="nd-attrib-item">创建：{{ displayCreatedBy }}</span>
+              <span v-if="displayUpdatedBy" class="nd-attrib-item">更新：{{ displayUpdatedBy }}</span>
+            </div>
+          </div>
           <div class="modal-actions">
-            <!-- 去学习：切到对话视图，后端按小节教学（见 chat_service._build_learn_block） -->
+            <!-- 去学习（仅所有者可学；他人库替换为「Fork 后开始学习」） -->
             <button
+              v-if="canStudy"
               class="action-btn learn-btn"
               title="按小节带你过一遍这个知识点"
               @click="emit('go-learn', nodeInfo.id)"
             >
               <AppIcon name="bookOpen" :size="16" />
               去学习
+            </button>
+            <button
+              v-else
+              class="action-btn learn-btn"
+              :disabled="forkingForStudy"
+              title="Fork 到自己名下后即可记录掌握度与学习进度"
+              @click="handleForkForStudy"
+            >
+              <AppIcon name="gitFork" :size="15" />
+              {{ forkingForStudy ? 'Fork 中…' : 'Fork 后开始学习' }}
             </button>
             <!-- 全屏：读长讲义/写长文的唯一诉求。只改面板尺寸，不换路由也不换组件 -->
             <button
@@ -438,7 +906,7 @@ onUnmounted(() => window.removeEventListener('keydown', handleKeydown))
             >
               <AppIcon :name="fullscreen ? 'minimize' : 'maximize'" :size="16" />
             </button>
-            <button class="action-btn close-btn" @click="emit('close')" title="关闭">
+            <button class="action-btn close-btn" @click="requestClose" title="关闭">
               <AppIcon name="x" :size="18" />
             </button>
           </div>
@@ -462,6 +930,7 @@ onUnmounted(() => window.removeEventListener('keydown', handleKeydown))
                 <span class="nd-side-title">小节</span>
                 <span class="nd-side-count">{{ docList.length }}</span>
                 <button
+                  v-if="canStudy"
                   type="button"
                   class="nd-quiz-new"
                   title="按这个知识点去出题"
@@ -492,9 +961,9 @@ onUnmounted(() => window.removeEventListener('keydown', handleKeydown))
                         :title="learnTag(s).title"
                       >{{ learnTag(s).text }}</span>
                     </button>
-                    <!-- 按小节出题（老节点的「正文」项没有小节 id，不显示） -->
+                    <!-- 按小节出题（需可写且可学；老节点的「正文」项没有小节 id，不显示） -->
                     <button
-                      v-if="hasSections && s.id !== LEGACY_DOC.id"
+                      v-if="canWrite && canStudy && hasSections && s.id !== LEGACY_DOC.id"
                       type="button"
                       class="section-quiz-btn"
                       :disabled="!!sectionQuiz"
@@ -536,7 +1005,7 @@ onUnmounted(() => window.removeEventListener('keydown', handleKeydown))
                     </ul>
                     <div v-else class="quiz-empty">
                       <span>还没有试题</span>
-                      <button type="button" class="quiz-goto-btn" @click="openQuizCreator">去出题</button>
+                      <button v-if="canStudy" type="button" class="quiz-goto-btn" @click="openQuizCreator">去出题</button>
                     </div>
                   </template>
                 </div>
@@ -548,7 +1017,7 @@ onUnmounted(() => window.removeEventListener('keydown', handleKeydown))
               <!-- 学习状态操作条：用户自己标记“这一节我懂不懂 / 读完了没”。
                    这里是**用户**的入口；AI 讲完一节也会自动记「已懂」（mark_by='ai'，虚线描边区分）。
                    已懂 ≠ 通过 —— 进对话后会先出题验证（后端口径，见 section_learn）。 -->
-              <div v-if="activeSectionId && activeSectionId !== LEGACY_DOC.id" class="section-learn-bar">
+              <div v-if="canStudy && activeSectionId && activeSectionId !== LEGACY_DOC.id" class="section-learn-bar">
                 <button
                   type="button" class="slb-btn"
                   :class="{ on: activeLearn.mark === 'understood' }"
@@ -582,6 +1051,19 @@ onUnmounted(() => window.removeEventListener('keydown', handleKeydown))
                   {{ learnProgress.passed }}/{{ learnProgress.total }} 节
                 </span>
               </div>
+              <div v-else-if="!canStudy && activeSectionId && activeSectionId !== LEGACY_DOC.id" class="nd-fork-hint-bar">
+                <AppIcon name="info" :size="13" />
+                <span>他人知识库不可直接记录学习状态</span>
+                <button
+                  type="button"
+                  class="nd-fork-inline-btn"
+                  :disabled="forkingForStudy"
+                  @click="handleForkForStudy"
+                >
+                  <AppIcon name="gitFork" :size="12" />
+                  Fork 后开始学习
+                </button>
+              </div>
               <p v-if="learnError" class="save-error section-gen-error">{{ learnError }}</p>
               <!-- 小节级溯源：本节的资料来源（无来源不占位） -->
               <p v-if="activeSources.length" class="section-sources">
@@ -609,9 +1091,72 @@ onUnmounted(() => window.removeEventListener('keydown', handleKeydown))
               :doc="wsDoc"
               :load-text="wsLoadText"
               :save-text="wsSaveText"
+              :before-edit="handleBeforeEdit"
+              :readonly-reason="lockReadonlyReason"
+              :can-edit="canWrite"
               empty-title="这个节点还没有正文"
               empty-hint="可以让 AI 在对话里补全，或让它重新做一次小节化"
-            />
+              @edit-end="handleEditEnd"
+              @edit-activity="noteEditActivity"
+            >
+              <template #readonly-actions>
+                <button
+                  v-if="lockedByOther && isOwner"
+                  type="button"
+                  class="nd-force-unlock-btn"
+                  :disabled="forceUnlocking"
+                  @click="handleForceUnlock"
+                >
+                  <AppIcon name="unlock" :size="12" />
+                  <span>{{ forceUnlocking ? '解锁中…' : '强制解锁' }}</span>
+                </button>
+              </template>
+              <template #conflict="{ draft, reload }">
+                <div v-if="versionConflict" class="nd-conflict-bar" role="alert">
+                  <AppIcon name="alertCircle" :size="14" />
+                  <span class="nd-conflict-text">
+                    {{ versionConflictMsg || '节点已被他人更新，点击刷新最新内容' }}
+                  </span>
+                  <button
+                    type="button"
+                    class="nd-conflict-btn"
+                    @click="copyConflictDraft(draft)"
+                  >
+                    <AppIcon name="copy" :size="12" />
+                    复制草稿
+                  </button>
+                  <button
+                    type="button"
+                    class="nd-conflict-btn nd-conflict-btn--primary"
+                    @click="handleRefreshLatest(reload)"
+                  >
+                    <AppIcon name="refresh" :size="12" />
+                    刷新最新内容
+                  </button>
+                </div>
+                <div v-else-if="evictedDraft" class="nd-evicted-bar" role="alert">
+                  <AppIcon name="alertCircle" :size="14" />
+                  <span class="nd-conflict-text">
+                    编辑锁已被释放，已为你保留刚才的草稿，可先复制保存再继续编辑。
+                  </span>
+                  <button
+                    type="button"
+                    class="nd-conflict-btn"
+                    @click="copyConflictDraft(evictedDraft)"
+                  >
+                    <AppIcon name="copy" :size="12" />
+                    复制草稿
+                  </button>
+                  <button
+                    type="button"
+                    class="nd-conflict-btn"
+                    @click="evictedDraft = ''"
+                  >
+                    关闭
+                  </button>
+                </div>
+              </template>
+            </DocWorkspace>
           </div>
         </div>
       </div>
@@ -642,6 +1187,117 @@ onUnmounted(() => window.removeEventListener('keydown', handleKeydown))
 }
 
 /* min-width:0 + ellipsis：窄屏时标题先收缩，别把右侧按钮挤出面板 */
+.nd-title-wrap {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.nd-attrib {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: 11px;
+  color: var(--color-text-placeholder);
+}
+.nd-version-pill {
+  padding: 0 6px;
+  border-radius: var(--radius-xs);
+  background: var(--color-primary-soft);
+  color: var(--color-primary);
+  font-family: var(--font-mono);
+  font-weight: 600;
+}
+.nd-attrib-item {
+  white-space: nowrap;
+}
+.nd-fork-hint-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 24px;
+  border-bottom: 1px solid var(--color-border);
+  background: var(--color-info-soft);
+  color: var(--color-text-secondary);
+  font-size: 12px;
+}
+.nd-fork-inline-btn {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 9px;
+  border: 1px solid var(--color-primary);
+  border-radius: var(--radius-md);
+  background: var(--color-primary);
+  color: var(--color-text-inverse);
+  font-size: 12px;
+  cursor: pointer;
+}
+.nd-fork-inline-btn:disabled { opacity: 0.6; cursor: not-allowed; }
+.nd-force-unlock-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border: 1px solid var(--color-warning);
+  border-radius: var(--radius-sm);
+  background: var(--color-bg-card);
+  color: var(--color-warning);
+  font-size: 12px;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+.nd-force-unlock-btn:hover:not(:disabled) {
+  background: var(--color-warning);
+  color: var(--color-text-inverse);
+}
+.nd-conflict-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 8px 14px;
+  border-bottom: 1px solid var(--color-danger);
+  background: var(--color-danger-soft);
+  color: var(--color-danger);
+  font-size: 12px;
+  flex-shrink: 0;
+}
+.nd-evicted-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 8px 14px;
+  border-bottom: 1px solid var(--color-warning);
+  background: var(--color-warning-soft);
+  color: var(--color-warning);
+  font-size: 12px;
+  flex-shrink: 0;
+}
+.nd-conflict-text {
+  flex: 1 1 auto;
+  min-width: 160px;
+}
+.nd-conflict-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 9px;
+  border: 1px solid var(--color-border-default);
+  border-radius: var(--radius-sm);
+  background: var(--color-bg-card);
+  color: var(--color-text-primary);
+  font-size: 12px;
+  cursor: pointer;
+}
+.nd-conflict-btn--primary {
+  border-color: var(--color-danger);
+  background: var(--color-danger);
+  color: var(--color-text-inverse);
+}
 .modal-title { font-size: 18px; font-weight: 700; color: var(--color-text-primary); margin: 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .modal-actions { display: flex; align-items: center; gap: 8px; }
 

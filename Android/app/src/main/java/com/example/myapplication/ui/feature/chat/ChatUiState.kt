@@ -57,6 +57,7 @@ data class QuotedText(
  * @param kbTree 知识库目录树缓存
  * @param isLoadingKbTree 正在拉取知识库目录树
  * @param kbError 知识库加载或选区错误提示
+ * @param activeLibraryName 当前激活知识库名称（展示在顶栏副标题）
  */
 data class ChatUiState(
     val convId: String = ChatRepository.newConversationId(),
@@ -78,6 +79,7 @@ data class ChatUiState(
     val kbTree: List<KbTreeNodeDto> = emptyList(),
     val isLoadingKbTree: Boolean = false,
     val kbError: String? = null,
+    val activeLibraryName: String = "",
 ) {
     /** 还没有任何消息 → 显示问候语与建议问（对齐 Web 端空态）。 */
     val isEmpty: Boolean get() = messages.isEmpty()

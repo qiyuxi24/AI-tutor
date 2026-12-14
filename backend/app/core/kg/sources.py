@@ -17,10 +17,16 @@ class _SourcesMixin:
             **节点不存在或不属于当前用户 → `[]`**（他人节点视同不存在）。
             `locator`（时间定位，如 `"t=754"`）只在写入时给过才有这个键。
         """
-        row = self._conn.execute(
-            "SELECT sources FROM nodes WHERE id = ? AND user_id = ?",
-            (node_id, self.user_id),
-        ).fetchone()
+        if self.library_id is not None:
+            row = self._conn.execute(
+                "SELECT sources FROM nodes WHERE id = ? AND user_id = ? AND library_id = ?",
+                (node_id, self.user_id, self.library_id),
+            ).fetchone()
+        else:
+            row = self._conn.execute(
+                "SELECT sources FROM nodes WHERE id = ? AND user_id = ?",
+                (node_id, self.user_id),
+            ).fetchone()
         return _parse_sources(row["sources"]) if row is not None else []
 
     def add_sources(self, node_id: str, entries: list[dict]) -> bool:
@@ -43,10 +49,16 @@ class _SourcesMixin:
         """
         if not entries:
             return False
-        row = self._conn.execute(
-            "SELECT sources FROM nodes WHERE id = ? AND user_id = ?",
-            (node_id, self.user_id),
-        ).fetchone()
+        if self.library_id is not None:
+            row = self._conn.execute(
+                "SELECT sources FROM nodes WHERE id = ? AND user_id = ? AND library_id = ?",
+                (node_id, self.user_id, self.library_id),
+            ).fetchone()
+        else:
+            row = self._conn.execute(
+                "SELECT sources FROM nodes WHERE id = ? AND user_id = ?",
+                (node_id, self.user_id),
+            ).fetchone()
         if row is None:
             return False
 
@@ -196,9 +208,15 @@ class _SourcesMixin:
         if not node_ids:
             return []
         placeholders = ",".join("?" * len(node_ids))
-        rows = self._conn.execute(
-            f"SELECT id FROM nodes WHERE user_id = ? AND id IN ({placeholders})",
-            (self.user_id, *node_ids),
-        ).fetchall()
+        if self.library_id is not None:
+            rows = self._conn.execute(
+                f"SELECT id FROM nodes WHERE user_id = ? AND library_id = ? AND id IN ({placeholders})",
+                (self.user_id, self.library_id, *node_ids),
+            ).fetchall()
+        else:
+            rows = self._conn.execute(
+                f"SELECT id FROM nodes WHERE user_id = ? AND id IN ({placeholders})",
+                (self.user_id, *node_ids),
+            ).fetchall()
         owned = {r["id"] for r in rows}
         return [n for n in node_ids if n in owned]

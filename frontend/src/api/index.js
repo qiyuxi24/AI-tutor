@@ -1,5 +1,39 @@
 import axios from 'axios'
 import { fmt, ErrorDefs } from '../utils/errorCodes.js'
+import { getActiveLibraryId, setActiveLibraryId } from './libraryContext.js'
+
+export { getActiveLibraryId, setActiveLibraryId }
+
+const LIBRARY_SCOPED_PREFIXES = [
+  '/api/v1/knowledge',
+  '/api/v1/kb',
+  '/api/v1/quiz',
+  '/api/v1/rag',
+]
+
+function isLibraryScopedUrl(url) {
+  if (!url) return false
+  let path = String(url)
+  if (/^https?:\/\//i.test(path)) {
+    try {
+      path = new URL(path).pathname
+    } catch {
+      return false
+    }
+  }
+  return LIBRARY_SCOPED_PREFIXES.some(
+    (prefix) => path === prefix || path.startsWith(prefix + '/') || path.startsWith(prefix + '?')
+  )
+}
+
+function hasExplicitLibraryHeader(headers) {
+  if (!headers) return false
+  if (typeof headers.has === 'function' && headers.has('X-Library-Id')) return true
+  if (typeof headers.get === 'function' && headers.get('X-Library-Id')) return true
+  return Object.keys(headers).some(
+    (k) => k.toLowerCase() === 'x-library-id' && headers[k] != null && headers[k] !== ''
+  )
+}
 
 // 创建axios实例
 // 不设 baseURL，使用相对路径走 Vite 代理（开发环境）或同源部署（生产环境）
@@ -22,26 +56,42 @@ async function handleUnauthorized() {
   // ponytail: 不比对"请求发出时用的 token"，并发旧请求的 401 会把刚换来的新 token
   // 也清掉一次（代价 = 多一次重载，不会坏）。要消除就把请求时的 token 记进
   // config，401 时比对不一致直接忽略。
+  let hadSession = Boolean(localStorage.getItem('ai_tutor_token'))
   localStorage.removeItem('ai_tutor_token')
   localStorage.removeItem('ai_tutor_user')
   try {
     // 动态 import 打断 api ↔ store 的静态循环依赖（调用时两边都已加载完毕）
     const { useAuthStore } = await import('../stores/authStore.js')
-    useAuthStore().logout()
+    const authStore = useAuthStore()
+    if (authStore.isLoggedIn) hadSession = true
+    authStore.logout()
   } catch {
-    // 无活跃 pinia 的场合忽略：localStorage 已清，下面重载即可
+    // 无活跃 pinia 的场合忽略：localStorage 已清，下面按需重载即可
   }
-  // ponytail: 直接整体重载，复用 HomeView.onMounted 的登录墙；代价是丢掉页面上
-  // 未提交的编辑状态。要避免就改成 authStore 暴露响应式标志、由 HomeView 监听。
-  // 不会死循环：localStorage 已清空 → 重载后 ensureSession 立即 false → 只弹墙，不再发请求。
-  window.location.reload()
+  // 仅在原先确实持有会话（localStorage token 或 Pinia 登录态）时整页重载回到登录墙：
+  //   - 未登录态误发请求返回 401（两端均空）→ 绝不 reload，杜绝无限刷新死循环；
+  //   - 另一标签页清了 localStorage、本页 Pinia 仍登录 → 触发一次 reload 回到登录墙。
+  if (hadSession) {
+    window.location.reload()
+  }
 }
 
-// ═══ 请求拦截器：自动附加 JWT token ═══
+// ═══ 请求拦截器：自动附加 JWT token 与库作用域 X-Library-Id ═══
 apiClient.interceptors.request.use((config) => {
   const token = localStorage.getItem('ai_tutor_token')
   if (token) {
     config.headers.Authorization = `Bearer ${token}`
+  }
+  if (
+    !config.skipLibraryHeader
+    && isLibraryScopedUrl(config.url)
+    && !hasExplicitLibraryHeader(config.headers)
+    && !config.params?.library_id
+  ) {
+    const libId = getActiveLibraryId()
+    if (libId) {
+      config.headers['X-Library-Id'] = libId
+    }
   }
   return config
 })
@@ -163,13 +213,23 @@ export const deactivateLlmModel = () =>
  * @param {Object|null} sel - 对话选区（见 chatStore.buildSelectionPayload）
  *   `{kb_node_ids, kb_node_name, context_node_ids}`；null = 未选任何资料/知识点
  * @param {string} convId - 前端对话 ID（多端登录下按对话串行；缺省 = 不串行）
+ * @param {Object} [options] - 可选库上下文 `{ libraryId?, crossLibrary? }`
  * @returns {AbortController} 用于取消请求
  */
-export const sendMessageStream = (messages, callbacks = {}, currentNode = '', sel = null, convId = '') => {
+export const sendMessageStream = (
+  messages,
+  callbacks = {},
+  currentNode = '',
+  sel = null,
+  convId = '',
+  options = {},
+) => {
   const controller = new AbortController()
   const { onToken, onThinking, onToolStart, onToolResult, onAgentStart, onAgentDone, onDone, onError } = callbacks
 
   const token = localStorage.getItem('ai_tutor_token')
+  const effectiveLibraryId = options?.libraryId || getActiveLibraryId() || null
+  const crossLibrary = !!options?.crossLibrary
 
   // 空数组必须原样发：后端把 `kb_node_ids: []` 定义成"选了范围但里面没文件 → 检索不到
   // 任何东西"，而 `null` 是"不限范围"。旧实现写 `kb?.nodeIds || null`，正好把两者搞反
@@ -181,11 +241,16 @@ export const sendMessageStream = (messages, callbacks = {}, currentNode = '', se
     kb_node_name: sel?.kb_node_name ?? null,
     context_node_ids: sel?.context_node_ids ?? null,
     conv_id: convId || null,
+    library_id: effectiveLibraryId,
+    cross_library: crossLibrary,
   })
 
   const headers = { 'Content-Type': 'application/json' }
   if (token) {
     headers['Authorization'] = `Bearer ${token}`
+  }
+  if (effectiveLibraryId) {
+    headers['X-Library-Id'] = effectiveLibraryId
   }
 
   fetch('/api/v1/chat/stream', {

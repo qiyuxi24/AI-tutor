@@ -17,12 +17,16 @@
  * 「在图谱中显示」的副作用（切视图 + 高亮）属 HomeView，本组件只转发意图。
  */
 import { computed, ref } from 'vue'
+import { getActivePinia } from 'pinia'
 import KbPanel from '../components/KbPanel.vue'
 import DocWorkspace from '../components/DocWorkspace.vue'
 import SidePanel from '../components/SidePanel.vue'
 import { getKbNodeRaw, getKbNodeText, saveKbNodeText } from '../api/kb.js'
+import { useLibraryStore } from '../stores/libraryStore.js'
 
 const emit = defineEmits(['show-in-graph', 'open-lecture'])
+const libraryStore = getActivePinia() ? useLibraryStore() : null
+const canWrite = computed(() => (libraryStore ? libraryStore.canWrite : true))
 
 /** 左栏宽度：与图谱页共用同一个 storage key 会让两处互相改宽度，故用独立的 kb-page */
 const treeWidth = ref(280)
@@ -41,7 +45,7 @@ async function loadText(doc) {
     text: data?.markdown || '',
     totalChars: data?.total_chars ?? 0,
     truncated: !!data?.truncated,
-    editable: !!data?.editable,
+    editable: canWrite.value && !!data?.editable,
   }
 }
 
@@ -65,6 +69,12 @@ function handleOpenFile(doc) {
   openedDoc.value = doc
 }
 
+function handleMovedDocs(movedSet) {
+  if (openedDoc.value && movedSet?.has(Number(openedDoc.value.id))) {
+    openedDoc.value = null
+  }
+}
+
 /**
  * 打开的是不是「结构化讲义」（目录树里带 `lecture: true`）。
  * 只在此时显示「看讲义」——普通上传的 md 没有时间轴，给入口只会点出 404。
@@ -84,12 +94,18 @@ const isLecture = computed(() => openedDoc.value?.lecture === true)
       v-model:width="treeWidth"
       v-model:collapsed="treeCollapsed"
     >
-      <KbPanel page-mode @show-in-graph="emit('show-in-graph', $event)" @open-file="handleOpenFile" />
+      <KbPanel
+        page-mode
+        @show-in-graph="emit('show-in-graph', $event)"
+        @open-file="handleOpenFile"
+        @moved="handleMovedDocs"
+      />
     </SidePanel>
 
     <DocWorkspace
       ref="workspaceRef"
       :doc="openedDoc"
+      :can-edit="canWrite"
       :load-text="loadText"
       :save-text="saveText"
       :load-raw="loadRaw"

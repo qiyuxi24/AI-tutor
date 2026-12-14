@@ -44,12 +44,20 @@ class ConversationRepository(
             is ApiResult.Failure -> res
         }
 
+    /**
+     * 拉取当前激活知识库的资料目录树。
+     *
+     * 底层走 [com.example.myapplication.data.remote.ApiClient]，自动按当前库附带 `X-Library-Id`。
+     */
     suspend fun fetchKbTree(): ApiResult<List<KbTreeNodeDto>> =
         when (val res = api.getKbTree()) {
             is ApiResult.Success -> ApiResult.Success(res.value.tree.orEmpty())
             is ApiResult.Failure -> res
         }
 
+    /**
+     * 展开选定资料目录/文件节点为对话检索上下文（同样经 `ApiClient` 自动携带 `X-Library-Id`）。
+     */
     suspend fun resolveKbContext(nodeId: Long, name: String): ApiResult<KbContextScope> =
         when (val res = api.collectKbContext(nodeId)) {
             is ApiResult.Success -> {

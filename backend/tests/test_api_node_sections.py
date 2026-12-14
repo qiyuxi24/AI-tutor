@@ -237,8 +237,16 @@ def test_get_section_ok(api):
 
     assert r.status_code == 200
     body = r.json()
-    assert body == {"id": "s01", "title": "定义与几何意义", "kind": "definition",
-                    "status": "filled", "content": "# 定义\n\n二重积分的定义……"}
+    for k, v in {
+        "id": "s01",
+        "title": "定义与几何意义",
+        "kind": "definition",
+        "status": "filled",
+        "content": "# 定义\n\n二重积分的定义……",
+    }.items():
+        assert body[k] == v
+    assert body["version"] == 1
+    assert "lock" in body
 
 
 def test_get_section_missing_section_404(api):
@@ -353,7 +361,8 @@ def test_delete_section_ok(api):
     r = api["client"].delete("/api/v1/knowledge/node/new_node/section/s01")
 
     assert r.status_code == 200
-    assert r.json() == {"deleted": True}
+    assert r.json()["deleted"] is True
+    assert r.json()["version"] >= 2
     assert api["kg"].deleted_calls == [("new_node", "s01")]
 
 
@@ -421,8 +430,10 @@ def test_real_section_read_delete_roundtrip(real_api):
     assert sec["content"] == "# 定义\n\n正文。"
     assert sec["kind"] == "definition"
 
-    assert real_api["client"].delete(
-        f"/api/v1/knowledge/node/legacy/section/{sid}").json() == {"deleted": True}
+    del_body = real_api["client"].delete(
+        f"/api/v1/knowledge/node/legacy/section/{sid}").json()
+    assert del_body["deleted"] is True
+    assert del_body["version"] >= 2
     assert real_api["client"].get(
         f"/api/v1/knowledge/node/legacy/section/{sid}").status_code == 404
 

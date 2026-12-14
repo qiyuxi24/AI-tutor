@@ -31,6 +31,7 @@ import { defineStore } from 'pinia'
 import { ref, computed } from 'vue'
 import { ElMessage } from 'element-plus'
 import { sendMessageStream, apiClient } from '../api/index.js'
+import { useLibraryStore } from './libraryStore.js'
 // 注：空回复文案改用 E-CLIENT-008（`clientError('CHAT_EMPTY')`）——比通用 E-COMM-007
 // 更准确，且直接指向「可重试」；因此不再需要 fmt / ErrorDefs。
 import { clientError } from '../utils/errorCodes.js'
@@ -133,6 +134,7 @@ function todayLabel(date) {
 }
 
 export const useChatStore = defineStore('chat', () => {
+  const libraryStore = useLibraryStore()
   // ─── 对话状态 ───
   const conversations = ref([])
   const currentId = ref(null)
@@ -602,13 +604,23 @@ export const useChatStore = defineStore('chat', () => {
   }
 
   /**
-   * 更新节点内容（Markdown）
+   * 更新节点内容（Markdown，支持可选乐观并发版本号 expected_version）
    * @param {string} nodeId
-   * @param {{ content: string }} payload
+   * @param {string | { content: string, expected_version?: number }} payload
+   * @param {number|null} [expectedVersion]
    */
-  async function updateNodeContent(nodeId, payload) {
-    await apiClient.put(`/api/v1/knowledge/node/${nodeId}`, payload)
+  async function updateNodeContent(nodeId, payload, expectedVersion = null) {
+    const body = typeof payload === 'string'
+      ? { content: payload, ...(expectedVersion != null ? { expected_version: expectedVersion } : {}) }
+      : {
+          ...(payload || {}),
+          ...(expectedVersion != null && payload?.expected_version == null
+            ? { expected_version: expectedVersion }
+            : {}),
+        }
+    const { data } = await apiClient.put(`/api/v1/knowledge/node/${nodeId}`, body)
     await refreshGraph(true)
+    return data
   }
 
   /**
@@ -784,6 +796,10 @@ export const useChatStore = defineStore('chat', () => {
     }
     conversations.value = saved
 
+    // 第 1.5 步：严格先校验并确立 activeLibraryId，再并发拉取图谱与建图状态，
+    // 消除首屏 X-Library-Id 竞态（失败内部降级，不阻断后续初始化）。
+    await libraryStore.init()
+
     // ── 首屏三组请求并发发出（2026-11-16）──
     // 旧实现是一条串行 await 链：一次刷新要等 4 个来回才连得上 SSE。但三者之间
     // **没有**数据依赖，只有组**内**才有（见各组注释）：
@@ -843,6 +859,14 @@ export const useChatStore = defineStore('chat', () => {
     const buildStatusGroup = restoreGraphBuildStatus()
 
     await Promise.all([sessionGroup, subjectGroup, buildStatusGroup])
+
+    // 切库联动：切库时清空对话选区并刷新新库学科与图谱（由 libraryStore 按 key 注册，无反向依赖）
+    libraryStore.registerAfterSwitchHandler('chat', async () => {
+      clearSelection()
+      currentSubject.value = null
+      graphLoaded.value = false
+      await refreshGraph()
+    })
 
     // 连接 SSE，后端数据变更时自动刷新图谱
     // ⚠️ 必须最后：连上就可能立刻收到事件，不能早于上面三组把状态就位。
@@ -924,6 +948,9 @@ export const useChatStore = defineStore('chat', () => {
           const data = JSON.parse(event.data)
           if (data.type === 'graph_updated') {
             handleGraphUpdated(data)
+          } else if (data.type === 'node_lock_changed') {
+            // 多人共写节点编辑锁变更（瞬态）→ 转发给唯一真源 libraryStore
+            libraryStore.applyLockEvent(data)
           } else if (data.type === 'quiz_ready') {
             // 对话内出题完成（后台任务，约 40s 后到达）→ 追加一条题目消息
             handleQuizReady(data)
@@ -1051,6 +1078,19 @@ export const useChatStore = defineStore('chat', () => {
    * `subject` 只在"就是当前正在看的学科"时才切视图 —— 后台建别的学科不该把当前画布掀掉。
    */
   function handleGraphUpdated(data) {
+    // 库列表变更通知（Fork / 受邀协作）：豁免 3 秒 CRUD 抑制并刷新库列表
+    const isLibraryEvent = data?.action === 'library_forked' || data?.action === 'library_invited'
+    if (isLibraryEvent) {
+      libraryStore.fetchLibraries().catch(() => {})
+      if (data.library_id && libraryStore.activeLibraryId && data.library_id !== libraryStore.activeLibraryId) {
+        return
+      }
+      return refreshGraph()
+    }
+    // 忽略非当前活跃库的图谱更新噪音
+    if (data?.library_id && libraryStore.activeLibraryId && data.library_id !== libraryStore.activeLibraryId) {
+      return
+    }
     const isGraphBuild = data && typeof data.ok === 'boolean'
     if (!isGraphBuild && sseSuppressTimer) return   // 自身 CRUD 的重复通知，照旧抑制
     if (isGraphBuild) {
@@ -1570,6 +1610,10 @@ export const useChatStore = defineStore('chat', () => {
       // 选区也以**当前对话**为准（同 B-1 的理由）：切对话后不能带上另一个对话的选区。
       buildSelectionPayload(),
       conv.id, // 多端串行键：同一对话的请求在后端排队，避免两端同时改同一份历史
+      {
+        libraryId: libraryStore.activeLibraryId || undefined,
+        crossLibrary: libraryStore.effectiveCrossLibrary,
+      },
     )
   }
 

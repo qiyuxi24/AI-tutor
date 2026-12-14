@@ -92,7 +92,7 @@ def archive_html(kg, url: str, raw_html: str, title: str = "") -> Optional[str]:
     Markdown 转换复用采集模块的唯一实现（**惰性 import**：`web_page` 拉采集栈、
     `knowledge_writer` 拉写入栈，工具 import 期不必付这个成本）。
     """
-    if kg is None or not (raw_html or "").strip():
+    if kg is None or getattr(kg, "read_only", False) or not (raw_html or "").strip():
         return None
     if not is_open(url, raw_html):
         logger.warning("网页存档跳过（%s）：%s", url, classify(url, raw_html)[1])
@@ -114,7 +114,7 @@ def archive_html(kg, url: str, raw_html: str, title: str = "") -> Optional[str]:
 def fetch_and_archive(kg, url: str, timeout: float = _ARCHIVE_TIMEOUT) -> Optional[str]:
     """下载 url → 存档为图谱节点；SSRF 拒绝 / 非 200 / 非 HTML / 网络失败一律静默返回 None。"""
     url = (url or "").strip()
-    if kg is None or not url:
+    if kg is None or getattr(kg, "read_only", False) or not url:
         return None
 
     blocked = is_blocked_url(url)

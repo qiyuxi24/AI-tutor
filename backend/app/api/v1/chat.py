@@ -12,11 +12,14 @@
 """
 import json
 import asyncio
-from fastapi import APIRouter, Request, Depends
+from typing import Optional
+from fastapi import APIRouter, Header, Request, Depends
 from fastapi.responses import StreamingResponse, JSONResponse
 from app.models.schemas import ChatRequest, ChatResponse
 from app.core.auth import get_current_user
 from app.core.keyed_lock import keyed_lock
+from app.core.library_store import library_store
+from app.core.rag_scope import normalize_library_id, resolve_rag_scope
 from app.core.rate_limiter import chat_rate_limiter
 from app.services.chat_service import process_message, process_message_stream
 
@@ -75,8 +78,12 @@ def _conv_lock_key(user_id: int, conv_id: str | None) -> str:
 
 
 @router.post("/chat", response_model=ChatResponse)
-async def handle_chat(request: ChatRequest, raw_request: Request,
-                      user_id: int = Depends(get_current_user)):
+async def handle_chat(
+    request: ChatRequest,
+    raw_request: Request,
+    x_library_id: Optional[str] = Header(default=None, alias="X-Library-Id"),
+    user_id: int = Depends(get_current_user),
+):
     """
     处理对话请求（一次性回复，兼容旧版前端）
 
@@ -86,8 +93,21 @@ async def handle_chat(request: ChatRequest, raw_request: Request,
     if rate_limit_resp:
         return rate_limit_resp
 
+    effective_lib = normalize_library_id(request.library_id, x_library_id)
+    scope = (
+        resolve_rag_scope(
+            actor_id=user_id,
+            library_id=effective_lib,
+            cross_library=request.cross_library,
+            store=library_store,
+        )
+        if (effective_lib is not None or request.cross_library)
+        else None
+    )
+
     kb = _build_kb_context(request)
     async with keyed_lock(_conv_lock_key(user_id, request.conv_id)):
+        extra = {"scope": scope} if scope is not None else {}
         reply, graph_analysis = await process_message(
             user_id=user_id,
             messages=request.messages,
@@ -95,13 +115,18 @@ async def handle_chat(request: ChatRequest, raw_request: Request,
             kb=kb,
             context_node_ids=request.context_node_ids,
             conv_id=request.conv_id,
+            **extra,
         )
     return ChatResponse(reply=reply, graph_analysis=graph_analysis)
 
 
 @router.post("/chat/stream")
-async def handle_chat_stream(request: ChatRequest, raw_request: Request,
-                             user_id: int = Depends(get_current_user)):
+async def handle_chat_stream(
+    request: ChatRequest,
+    raw_request: Request,
+    x_library_id: Optional[str] = Header(default=None, alias="X-Library-Id"),
+    user_id: int = Depends(get_current_user),
+):
     """
     统一流式对话端点（方案 B）
 
@@ -112,8 +137,22 @@ async def handle_chat_stream(request: ChatRequest, raw_request: Request,
     if rate_limit_resp:
         return rate_limit_resp
 
+    # 必须在返回 StreamingResponse 之前同步校验库权限（确保 403/404 作为正常 HTTP 状态返回）
+    effective_lib = normalize_library_id(request.library_id, x_library_id)
+    scope = (
+        resolve_rag_scope(
+            actor_id=user_id,
+            library_id=effective_lib,
+            cross_library=request.cross_library,
+            store=library_store,
+        )
+        if (effective_lib is not None or request.cross_library)
+        else None
+    )
+
     async def event_stream():
         kb = _build_kb_context(request)
+        extra = {"scope": scope} if scope is not None else {}
 
         async with keyed_lock(_conv_lock_key(user_id, request.conv_id)):
             async for sse_chunk in process_message_stream(
@@ -123,6 +162,7 @@ async def handle_chat_stream(request: ChatRequest, raw_request: Request,
                 kb=kb,
                 context_node_ids=request.context_node_ids,
                 conv_id=request.conv_id,
+                **extra,
             ):
                 yield sse_chunk
 

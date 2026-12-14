@@ -25,11 +25,15 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.myapplication.data.AppContainer
+import com.example.myapplication.data.library.LibrarySessionState
 import com.example.myapplication.ui.feature.chat.ChatScreen
 import com.example.myapplication.ui.feature.chat.ChatUiState
 import com.example.myapplication.ui.feature.chat.ChatViewModel
 import com.example.myapplication.ui.feature.chat.ConversationDrawerSheet
 import com.example.myapplication.ui.feature.chat.KbContextSheet
+import com.example.myapplication.ui.feature.discover.DiscoverScreen
+import com.example.myapplication.ui.feature.discover.DiscoverUiState
+import com.example.myapplication.ui.feature.discover.DiscoverViewModel
 import com.example.myapplication.ui.feature.graph.GraphScreen
 import com.example.myapplication.ui.feature.login.LoginScreen
 import com.example.myapplication.ui.feature.login.LoginViewModel
@@ -94,13 +98,29 @@ fun AppScaffold(
         factory = chatViewModelFactory(container, userName),
     )
     val chatState by chatViewModel.uiState.collectAsState()
+
+    val discoverViewModel: DiscoverViewModel = viewModel(
+        key = "discover:$userName",
+        factory = DiscoverViewModel.factory(
+            libraryApi = container.libraryApi,
+            libraryRepository = container.libraryRepository,
+        ),
+    )
+    val discoverState by discoverViewModel.uiState.collectAsState()
+    val libraryState by container.libraryRepository.state.collectAsState()
+
     val drawerState = rememberDrawerState(initialValue = DrawerValue.Closed)
     val scope = rememberCoroutineScope()
     val imeVisible = WindowInsets.ime.getBottom(LocalDensity.current) > 0
     var showKbPicker by remember { mutableStateOf(false) }
 
+    LaunchedEffect(userName) {
+        container.libraryRepository.refresh(userName)
+    }
+
     val handleLogout: () -> Unit = {
         chatViewModel.stopStreaming()
+        container.libraryRepository.clear()
         onLogout()
     }
 
@@ -142,6 +162,21 @@ fun AppScaffold(
             imeVisible = imeVisible,
             chatState = chatState,
             chatViewModel = chatViewModel,
+            discoverState = discoverState,
+            discoverViewModel = discoverViewModel,
+            libraryState = libraryState,
+            onSelectLibrary = container.libraryRepository::selectLibrary,
+            onSwitchToForkedLibrary = { forkedLibraryId ->
+                container.libraryRepository.selectLibrary(forkedLibraryId, allowUncached = true)
+                if (container.libraryRepository.state.value.libraries.none { it.id == forkedLibraryId }) {
+                    scope.launch {
+                        container.libraryRepository.selectAndRefreshIfMissing(userName, forkedLibraryId)
+                    }
+                }
+            },
+            onRefreshLibraries = {
+                scope.launch { container.libraryRepository.refresh(userName) }
+            },
             onOpenDrawer = {
                 chatViewModel.refreshConversations(showLoading = chatState.conversations.isEmpty())
                 scope.launch { drawerState.open() }
@@ -183,6 +218,12 @@ private fun AppScaffoldContent(
     imeVisible: Boolean,
     chatState: ChatUiState,
     chatViewModel: ChatViewModel,
+    discoverState: DiscoverUiState,
+    discoverViewModel: DiscoverViewModel,
+    libraryState: LibrarySessionState,
+    onSelectLibrary: (String) -> Unit,
+    onSwitchToForkedLibrary: (String) -> Unit,
+    onRefreshLibraries: () -> Unit,
     onOpenDrawer: () -> Unit,
     onOpenKbPicker: () -> Unit,
     onLogout: () -> Unit,
@@ -238,11 +279,35 @@ private fun AppScaffoldContent(
                     )
                 }
 
+                TabDestination.Discover -> DiscoverScreen(
+                    state = discoverState,
+                    onQueryChange = discoverViewModel::onQueryChange,
+                    onSubmitSearch = discoverViewModel::submitSearch,
+                    onClearQuery = discoverViewModel::clearQuery,
+                    onSelectSubject = discoverViewModel::selectSubject,
+                    onResetFilters = discoverViewModel::resetFilters,
+                    onSelectSort = discoverViewModel::selectSort,
+                    onRefresh = discoverViewModel::refresh,
+                    onRetry = discoverViewModel::retry,
+                    onLoadMore = discoverViewModel::loadMore,
+                    onOpenDetail = discoverViewModel::openDetail,
+                    onDismissDetail = discoverViewModel::dismissDetail,
+                    onForkCurrentDetail = discoverViewModel::forkCurrentDetail,
+                    onSwitchToForkedAndChat = { forkedLibraryId ->
+                        onSwitchToForkedLibrary(forkedLibraryId)
+                        discoverViewModel.dismissDetail()
+                        onSelectTab(TabDestination.Chat)
+                    },
+                    onDismissStatusNotice = discoverViewModel::dismissStatusNotice,
+                )
                 TabDestination.Progress -> ProgressScreen()
                 TabDestination.Graph -> GraphScreen()
                 TabDestination.Quiz -> QuizScreen()
                 TabDestination.Me -> MeScreen(
                     userName = userName,
+                    libraryState = libraryState,
+                    onSelectLibrary = onSelectLibrary,
+                    onRefreshLibraries = onRefreshLibraries,
                     onLogout = onLogout,
                 )
             }
@@ -273,6 +338,7 @@ private fun chatViewModelFactory(
             chatRepository = container.chatRepository,
             conversationRepository = container.conversationRepository,
             userName = userName,
+            libraryRepository = container.libraryRepository,
         ) as T
     }
 }

@@ -1,4 +1,5 @@
 """原 `core/knowledge_graph.py` 的 _ContentMixin 分域（逐字搬运，行为不变）。"""
+import json
 from datetime import datetime
 from typing import Optional
 
@@ -74,7 +75,10 @@ class _ContentMixin:
 
     def update_node_content(self, node_id: str, content: str, mode: str = "append",
                             caller: str = "human",
-                            content_status: Optional[str] = CONTENT_STATUS_FILLED) -> None:
+                            content_status: Optional[str] = CONTENT_STATUS_FILLED,
+                            *, actor_id: Optional[int] = None,
+                            expected_version: Optional[int] = None,
+                            bump_version: bool = True) -> int:
         """
         更新节点对应 MD 文件的内容
 
@@ -85,49 +89,146 @@ class _ContentMixin:
             caller: 调用方标识（"human" 或 "ai"），用于权限检查
             content_status: 写入后落到的填充状态（默认 filled —— 写正文即视为已填充，
                        两阶段建图的骨架节点据此转 filled）。写空内容不改状态，传 None 也不改。
+            actor_id: 实际操作者用户 ID（写入 updated_by）
+            expected_version: 可选乐观并发版本号，不匹配抛 VersionConflictError（先校验再写盘）
+            bump_version: True 时同一事务递增 version += 1
 
         异常:
             ValueError: 节点不存在或不支持的写入模式
             PermissionError: AI 试图修改人类创建的节点
+            VersionConflictError: expected_version 不匹配
         """
+        if mode not in ("replace", "append"):
+            raise ValueError(f"不支持的写入模式：{mode}，仅支持 replace 和 append")
         self._guard_human_content(caller, node_id)
 
-        node = self.get_node(node_id)
-        if node is None:
-            raise ValueError(f"节点不存在：{node_id}")
-
         md_path = self.nodes_dir / f"{node_id}.md"
-
-        if mode == "replace":
-            with open(md_path, "w", encoding="utf-8") as f:
-                f.write(content)
-        elif mode == "append":
-            with open(md_path, "a", encoding="utf-8") as f:
-                f.write(f"\n\n{content}")
-        else:
-            raise ValueError(f"不支持的写入模式：{mode}，仅支持 replace 和 append")
-
         # 正文变更也算节点变更 → 刷新行的 updated_at（顺带作废节点缓存，否则读到旧时间戳）
         # 两阶段建图：写入正文即把骨架节点转 filled；清空正文不改状态（否则误标"已填充"）
-        now = datetime.now().isoformat()
         mark = content_status if (content or "").strip() else None
-        with self._conn:
-            if mark:
-                self._conn.execute(
-                    "UPDATE nodes SET updated_at = ?, content_status = ?"
-                    " WHERE id = ? AND user_id = ?",
-                    (now, mark, node_id, self.user_id),
-                )
+        extra_sets: dict = {}
+        if mark:
+            extra_sets["content_status"] = mark
+
+        # 在 BEGIN IMMEDIATE 写事务内先做乐观 CAS 再写盘，防止冲突请求覆写磁盘正文
+        with self._write_txn():
+            new_ver = self._cas_bump_node_in_txn(
+                node_id,
+                expected_version=expected_version,
+                actor_id=actor_id,
+                bump_version=bump_version,
+                extra_sets=extra_sets or None,
+            )
+            if mode == "replace":
+                with open(md_path, "w", encoding="utf-8") as f:
+                    f.write(content)
             else:
-                self._conn.execute(
-                    "UPDATE nodes SET updated_at = ? WHERE id = ? AND user_id = ?",
-                    (now, node_id, self.user_id),
-                )
+                with open(md_path, "a", encoding="utf-8") as f:
+                    f.write(f"\n\n{content}")
+
         self.invalidate_content_cache(node_id)
         self._invalidate_cache()
         # P0-1 改正文即重索引：登记到 RAG 增量队列（检索里不该留旧正文）。
         if mark:
             mark_node_dirty(self.user_id, node_id)
+        return new_ver
+
+    def update_node_info_and_content(
+        self,
+        node_id: str,
+        info_data: dict,
+        content: str,
+        *,
+        mode: str = "replace",
+        caller: str = "human",
+        content_status: Optional[str] = CONTENT_STATUS_FILLED,
+        mastery_reason: str = "manual",
+        mastery_evidence: str = "",
+        actor_id: Optional[int] = None,
+        expected_version: Optional[int] = None,
+    ) -> int:
+        """在同一 `BEGIN IMMEDIATE` 事务内原子更新节点元数据、掌握度事件与 MD 正文（单次 CAS、单次 version += 1）。"""
+        if mode not in ("replace", "append"):
+            raise ValueError(f"不支持的写入模式：{mode}，仅支持 replace 和 append")
+        self._guard_human_content(caller, node_id)
+
+        allowed_fields = {
+            "name", "tags", "subject", "board", "summary", "mastery",
+            "added_by", "confidence",
+        }
+        updates = {k: info_data[k] for k in allowed_fields if k in info_data}
+        md_path = self.nodes_dir / f"{node_id}.md"
+        mark = content_status if (content or "").strip() else None
+
+        name_changed = False
+        old_name = ""
+
+        with self._write_txn():
+            if self.library_id is not None:
+                row = self._conn.execute(
+                    "SELECT name, mastery, version FROM nodes"
+                    " WHERE id = ? AND user_id = ? AND library_id = ?",
+                    (node_id, self.user_id, self.library_id),
+                ).fetchone()
+            else:
+                row = self._conn.execute(
+                    "SELECT name, mastery, version FROM nodes WHERE id = ? AND user_id = ?",
+                    (node_id, self.user_id),
+                ).fetchone()
+            if row is None:
+                raise ValueError(f"节点不存在：{node_id}")
+
+            current_ver = int(row["version"] or 1)
+            if expected_version is not None and current_ver != int(expected_version):
+                raise VersionConflictError(node_id, int(expected_version), current_ver)
+
+            event: tuple[int, int] | None = None
+            if "mastery" in updates:
+                try:
+                    before = int(row["mastery"] or 0)
+                    after = int(updates["mastery"])
+                except (TypeError, ValueError):
+                    pass
+                else:
+                    if after != before:
+                        event = (before, after)
+
+            old_name = str(row["name"] or "").strip()
+            if "name" in updates and old_name:
+                new_name = str(updates["name"] or "").strip()
+                name_changed = bool(new_name) and new_name != old_name
+
+            if "tags" in updates:
+                updates["tags"] = json.dumps(updates["tags"], ensure_ascii=False)
+            if mark:
+                updates["content_status"] = mark
+            updates["updated_at"] = datetime.now().isoformat()
+
+            new_ver = self._cas_bump_node_in_txn(
+                node_id,
+                expected_version=expected_version,
+                actor_id=actor_id,
+                bump_version=True,
+                extra_sets=updates,
+            )
+            if event:
+                self._record_mastery_event(
+                    node_id, event[0], event[1], mastery_reason, mastery_evidence
+                )
+            if mode == "replace":
+                with open(md_path, "w", encoding="utf-8") as f:
+                    f.write(content)
+            else:
+                with open(md_path, "a", encoding="utf-8") as f:
+                    f.write(f"\n\n{content}")
+
+        if name_changed:
+            self.register_alias(old_name, node_id, source="rename")
+        self.invalidate_content_cache(node_id)
+        self._invalidate_cache()
+        if mark:
+            mark_node_dirty(self.user_id, node_id)
+        return new_ver
 
     def set_content_status(self, node_id: str, status: str, caller: str = "human") -> None:
         """
