@@ -17,12 +17,13 @@
  * 主题切换 / 用户菜单已下沉到 ActivityBar 组件内部。
  */
 
-import { ref, onMounted, onUnmounted, computed, watch } from 'vue'
+import { ref, onMounted, onUnmounted, computed, watch, nextTick } from 'vue'
 import { useChatStore, BACKEND_RELOADED_EVENT } from '../stores/chatStore'
 import { useAuthStore } from '../stores/authStore'
 import { useLibraryStore } from '../stores/libraryStore.js'
+import { useImStore } from '../stores/imStore.js'
 import { formatError, clientError } from '../utils/errorCodes.js'
-import { notifyError, notifyInfo } from '../utils/feedback'
+import { notifyError, notifyInfo, notifyWarning } from '../utils/feedback'
 import { ballPrefs, loadBallPrefs } from '../utils/floatingBall.js'
 import { loadAvatar } from '../utils/avatar.js'
 import { useGraphLayout } from '../utils/graphLayout.js'
@@ -49,6 +50,7 @@ import LectureImportView from './LectureImportView.vue'
 import LectureDetailView from './LectureDetailView.vue'
 import SettingsView from './SettingsView.vue'
 import PlazaView from './PlazaView.vue'
+import ImView from './ImView.vue'
 import LibrarySwitcher from '../components/LibrarySwitcher.vue'
 import LibraryManageModal from '../components/LibraryManageModal.vue'
 import LibraryCollabModal from '../components/LibraryCollabModal.vue'
@@ -59,6 +61,7 @@ import AppIcon from '../components/AppIcon.vue'
 const store = useChatStore()
 const authStore = useAuthStore()
 const libraryStore = useLibraryStore()
+const imStore = useImStore()
 const viewMode = ref('chat')
 
 // ─── 知识库管理 / 协作与血缘 / 邀请码加入 / 祖先预览弹窗状态 ───
@@ -102,6 +105,82 @@ function handleOpenLibraryView() {
   showLibCollab.value = false
   lineagePreviewVisible.value = false
   viewMode.value = 'graph'
+}
+
+/** 协作弹窗「进入协作群聊」：关闭弹窗并直达对应知识库协作群 */
+async function handleOpenImLibraryGroup(libraryId) {
+  if (!libraryId) return
+  showLibCollab.value = false
+  viewMode.value = 'im'
+  sidebarCollapsed.value = true
+  try {
+    await imStore.openLibraryGroupAndSelect(libraryId)
+  } catch (e) {
+    notifyError(formatError(e, { action: '打开协作群聊' }))
+  }
+}
+
+/** IM 知识库分享卡片直达：公开库复用顶层 PlazaDetailModal；私有库先校验成员归属 */
+async function handleOpenImLibraryCard(card) {
+  if (!card?.library_id) return
+  if (card.visibility === 'public') {
+    openLineagePreview(card.library_id)
+    return
+  }
+  if (!libraryStore.loaded) {
+    await libraryStore.fetchLibraries().catch(() => {})
+  }
+  const inMyLibs = libraryStore.libraries.some((l) => l.id === card.library_id)
+  if (!inMyLibs) {
+    notifyWarning('该私有知识库您当前无访问权限，请联系所有者邀请加入')
+    return
+  }
+  try {
+    if (libraryStore.activeLibraryId !== card.library_id) {
+      const switched = await libraryStore.switchLibrary(card.library_id)
+      if (switched === false) return
+    }
+    viewMode.value = 'graph'
+  } catch (e) {
+    notifyError(formatError(e, { action: '打开知识库' }))
+  }
+}
+
+/** IM 知识点分享卡片直达：严格按切库 → 切图谱 → 等挂 → 切学科 → 聚焦 + 打开详情 */
+async function handleOpenImNodeCard(card) {
+  if (!card?.library_id || !card?.node_id) return
+  if (!libraryStore.loaded) {
+    await libraryStore.fetchLibraries().catch(() => {})
+  }
+  const inMyLibs = libraryStore.libraries.some((l) => l.id === card.library_id)
+  if (!inMyLibs) {
+    if (card.visibility !== 'public') {
+      notifyWarning('该知识点所属知识库为私有库，您当前无权访问')
+      return
+    }
+    openLineagePreview(card.library_id)
+    notifyInfo('公开知识库可先在预览中查看，或 Fork 到我的库后定位学习该知识点')
+    return
+  }
+  try {
+    if (libraryStore.activeLibraryId !== card.library_id) {
+      const switched = await libraryStore.switchLibrary(card.library_id)
+      if (switched === false) return
+    }
+    if (viewMode.value !== 'graph') {
+      viewMode.value = 'graph'
+      await nextTick()
+      await new Promise((r) => setTimeout(r, 450))
+    }
+    if (card.subject && card.subject !== store.currentSubject) {
+      await store.setSubject(card.subject)
+      await new Promise((r) => setTimeout(r, 350))
+    }
+    forceGraphRef.value?.focusNode(card.node_id)
+    await handleNodeDblClick(card.node_id)
+  } catch (e) {
+    notifyError(formatError(e, { action: '定位知识点' }))
+  }
 }
 
 /**
@@ -728,6 +807,14 @@ const slideTransition = {
         @join-invite="openJoinModal"
       />
 
+      <!-- 即时通讯（消息）一级页面 -->
+      <ImView
+        v-if="viewMode === 'im'"
+        :key="viewEpoch"
+        @open-library-card="handleOpenImLibraryCard"
+        @open-node-card="handleOpenImNodeCard"
+      />
+
       <!-- 知识库独立页：左栏文件树（KbPanel）+ 右侧常驻阅读/编辑区（DocWorkspace）。
            与图谱页右侧栏共用同一份 KbPanel，但两处职责不同：侧栏窄、只够边看图边挑资料
            （单击选中 / 双击弹只读预览），独立页是集中阅读与修改（单击即送正文到右侧，
@@ -825,6 +912,7 @@ const slideTransition = {
       @close="showLibCollab = false"
       @open-plaza-preview="openLineagePreview"
       @open-library="handleOpenLibraryView"
+      @open-im-group="handleOpenImLibraryGroup"
     />
 
     <!-- 独立「输入邀请码加入」小弹窗 -->

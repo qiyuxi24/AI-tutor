@@ -18,6 +18,7 @@
 import { ref } from 'vue'
 import { useTheme } from '../utils/theme'
 import { useAuthStore } from '../stores/authStore'
+import { useImStore } from '../stores/imStore.js'
 import { avatarState } from '../utils/avatar.js'
 import { BRAND_ICON } from '../utils/brandAssets.js'
 import AppIcon from './AppIcon.vue'
@@ -30,6 +31,7 @@ const emit = defineEmits(['select', 'open-profile', 'switch-account'])
 
 const { isDark, toggleTheme } = useTheme()
 const authStore = useAuthStore()
+const imStore = useImStore()
 const showUserMenu = ref(false)
 
 // 导航项：icon 直接是 icons.js 的键
@@ -38,6 +40,7 @@ const items = [
   { id: 'graph', title: '知识图谱', icon: 'graph' },
   { id: 'kb', title: '知识库', icon: 'database' },
   { id: 'plaza', title: '广场', icon: 'compass' },
+  { id: 'im', title: '消息', icon: 'messagesSquare' },
   { id: 'lecture', title: '视频导入', icon: 'film' },
   { id: 'quiz', title: '出题', icon: 'quiz' },
 ]
@@ -71,6 +74,13 @@ function handleUserMenu(action) {
         @click="handleSelect(item.id)"
       >
         <AppIcon :name="item.icon" :size="22" />
+        <span
+          v-if="item.id === 'im' && imStore.badgeLabel"
+          class="ab-badge"
+          :aria-label="`未读消息 ${imStore.badgeLabel}`"
+        >
+          {{ imStore.badgeLabel }}
+        </span>
       </button>
     </nav>
 
@@ -206,6 +216,24 @@ function handleUserMenu(action) {
   height: 22px;
   background: var(--color-accent);
   border-radius: 0 var(--radius-sm) var(--radius-sm) 0;
+}
+
+/* 消息 Tab 未读角标 */
+.ab-badge {
+  position: absolute;
+  top: 3px;
+  right: 2px;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 4px;
+  border-radius: var(--radius-full);
+  background: var(--color-danger);
+  color: var(--color-text-inverse);
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 16px;
+  text-align: center;
+  pointer-events: none;
 }
 
 /* 用户头像 */

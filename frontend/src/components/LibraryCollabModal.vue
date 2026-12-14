@@ -36,7 +36,7 @@ const props = defineProps({
   library: { type: Object, default: null },
 })
 
-const emit = defineEmits(['close', 'joined', 'open-plaza-preview', 'open-library', 'left-library'])
+const emit = defineEmits(['close', 'joined', 'open-plaza-preview', 'open-library', 'left-library', 'open-im-group'])
 
 const authStore = useAuthStore()
 const libraryStore = useLibraryStore()
@@ -412,7 +412,18 @@ function formatDate(iso) {
 
             <!-- 成员列表 -->
             <section class="lc-block">
-              <h2 class="lc-block-title">成员列表（{{ (ownerInfo ? 1 : 0) + members.length }}）</h2>
+              <div class="lc-block-head">
+                <h2 class="lc-block-title">成员列表（{{ (ownerInfo ? 1 : 0) + members.length }}）</h2>
+                <button
+                  v-if="targetLib?.id"
+                  type="button"
+                  class="btn btn-primary-soft btn-sm"
+                  @click="emit('open-im-group', targetLib.id)"
+                >
+                  <AppIcon name="messagesSquare" :size="13" />
+                  <span>进入协作群聊</span>
+                </button>
+              </div>
               <ul class="lc-list">
                 <li v-if="ownerInfo" class="lc-row">
                   <div class="lc-row-main">
