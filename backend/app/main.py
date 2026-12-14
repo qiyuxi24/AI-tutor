@@ -102,6 +102,7 @@ async def lifespan(app: FastAPI):
     from app.core.agent import debug_log, store as run_store
     from app.core.llm import usage as llm_usage
     from app.core import conversation_store, notices
+    from app.core.im import store as im_store_mod
 
     _JOBS = (
         ("agent_runs", run_store.prune),   # 分层：30 天全量 / 180 天摘 evidence / 180+ 删
@@ -110,6 +111,8 @@ async def lifespan(app: FastAPI):
         ("待投递通知", notices.prune),      # 7 天（A2-3：未补拉的通知也得过期）
         # 90 天：墓碑要活到每台设备都见过它，太短会让离线设备把对话同步复活
         ("对话墓碑", conversation_store.purge_tombstones),
+        # IM 未绑定孤儿附件（DB >24h + 磁盘 >600s 残留对账，返回清理总数 int）
+        ("IM孤儿附件", im_store_mod.prune_orphan_attachments),
     )
 
     def _prune_once(tag: str) -> None:

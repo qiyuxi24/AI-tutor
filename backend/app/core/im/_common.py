@@ -3,8 +3,10 @@ from __future__ import annotations
 
 import logging
 import shutil
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+import sqlite3
 from typing import Iterable, Optional
 
 from app.core import event_bus
@@ -146,3 +148,169 @@ def _safe_rmtree_conv_dir(files_root: Path, conv_id: str) -> bool:
         return False
     shutil.rmtree(conv_dir, ignore_errors=True)
     return True
+
+
+@dataclass(frozen=True)
+class ConvAccessContext:
+    """会话实时鉴权结果（供消息与附件子系统共用）。"""
+
+    conv: sqlite3.Row
+    conv_id: str
+    conv_type: str
+    my_role: str
+    is_archived: bool
+    live_member_ids: Optional[set[int]] = None
+    live_owner_id: Optional[int] = None
+    live_library_name: Optional[str] = None
+
+
+def _resolve_conv_access(
+    store,
+    conn: sqlite3.Connection,
+    actor_id: int,
+    conv_id: str,
+    *,
+    require_not_archived: bool = False,
+    preloaded_live: Optional[tuple[Optional[dict], bool]] = None,
+) -> ConvAccessContext:
+    """校验 actor 对会话的活跃成员资格与归档态（`library_group` 实时以 `knowledge.db` 为真值源）。"""
+    aid = int(actor_id)
+    conv = conn.execute(
+        "SELECT * FROM im_conversations WHERE id = ?", (conv_id,)
+    ).fetchone()
+    if conv is None:
+        raise ImError(ErrorCode.IM_CONVERSATION_NOT_FOUND, "会话不存在", status_code=404)
+
+    ctype = str(conv["type"])
+    if ctype == "library_group":
+        lid = str(conv["library_id"] or "")
+        if preloaded_live is not None:
+            live, ok = preloaded_live
+        else:
+            live, ok = store._query_library_live_state_ro(lid) if lid else (None, False)
+        if not ok:
+            raise ImError(
+                ErrorCode.COMM_SERVICE_UNAVAIL,
+                "知识库服务暂时不可用，请稍后重试",
+                status_code=503,
+            )
+        if live is not None:
+            if aid not in live["member_ids"]:
+                raise ImError(
+                    ErrorCode.IM_ACCESS_DENIED, "无权访问该知识库协作群", status_code=403
+                )
+            is_archived = bool(conv["archived"])
+            if require_not_archived and is_archived:
+                raise ImError(
+                    ErrorCode.IM_INVALID_OPERATION, "已归档会话不支持该操作", status_code=400
+                )
+            owner_id = int(live["owner_id"])
+            return ConvAccessContext(
+                conv=conv,
+                conv_id=conv_id,
+                conv_type=ctype,
+                my_role="owner" if aid == owner_id else "member",
+                is_archived=is_archived,
+                live_member_ids=set(live["member_ids"]),
+                live_owner_id=owner_id,
+                live_library_name=str(live["name"] or ""),
+            )
+
+        # knowledge.db 明确确认库已删 → 只读归档，回落 im_members 校验历史成员
+        mem = conn.execute(
+            "SELECT role FROM im_members WHERE conversation_id = ? AND user_id = ?",
+            (conv_id, aid),
+        ).fetchone()
+        if mem is None:
+            raise ImError(ErrorCode.IM_ACCESS_DENIED, "无权访问该会话", status_code=403)
+        if require_not_archived:
+            raise ImError(
+                ErrorCode.IM_INVALID_OPERATION, "知识库已删除，协作群已归档为只读", status_code=400
+            )
+        return ConvAccessContext(
+            conv=conv,
+            conv_id=conv_id,
+            conv_type=ctype,
+            my_role=str(mem["role"]),
+            is_archived=True,
+        )
+
+    mem = conn.execute(
+        "SELECT role FROM im_members WHERE conversation_id = ? AND user_id = ?",
+        (conv_id, aid),
+    ).fetchone()
+    if mem is None:
+        raise ImError(ErrorCode.IM_ACCESS_DENIED, "无权访问该会话", status_code=403)
+    is_archived = bool(conv["archived"])
+    if require_not_archived and is_archived:
+        raise ImError(
+            ErrorCode.IM_INVALID_OPERATION, "已归档会话不支持该操作", status_code=400
+        )
+    return ConvAccessContext(
+        conv=conv,
+        conv_id=conv_id,
+        conv_type=ctype,
+        my_role=str(mem["role"]),
+        is_archived=is_archived,
+    )
+
+
+def _assert_dm_sendable(
+    store,
+    conn: sqlite3.Connection,
+    conv: sqlite3.Row,
+    actor_id: int,
+    *,
+    peer_info: Optional[dict] = None,
+    peer_checked: bool = False,
+) -> None:
+    """DM 实时发送前门禁：对方已删号/禁用返 400 E-IM-006；非好友且拒收陌生人私聊返 403 E-IM-003。"""
+    if str(conv["type"]) != "dm":
+        return
+    aid = int(actor_id)
+    peer_id = _peer_from_pair_key(conv["dm_pair_key"], aid)
+    if peer_id is None:
+        raise ImError(ErrorCode.IM_INVALID_OPERATION, "私聊会话状态异常", status_code=400)
+    peer = peer_info if peer_checked else store.get_active_user(peer_id)
+    if peer is None:
+        raise ImError(
+            ErrorCode.IM_INVALID_OPERATION, "对方账号已注销或已禁用，无法发送", status_code=400
+        )
+    if not store.is_friend(aid, peer_id, conn=conn):
+        allow_dm, _ = store._batch_settings_map(conn, (peer_id,))[peer_id]
+        if not allow_dm:
+            raise ImPrivacyBlockedError(
+                ErrorCode.IM_STRANGER_DM_BLOCKED,
+                blocked_users=[{"user_id": peer_id, "username": peer["username"]}],
+                detail=f"用户 {peer['username']} 已关闭陌生人私聊",
+            )
+
+
+def _resolve_contained_path(files_root: Path, rel_path: str) -> Optional[Path]:
+    """严格校验 `rel_path` 落在 `files_root` 内部且不等于根目录本身，防路径穿越。"""
+    clean_rel = (rel_path or "").strip()
+    if not clean_rel or "\x00" in clean_rel:
+        return None
+    try:
+        resolved_root = files_root.resolve()
+        candidate = (resolved_root / clean_rel).resolve()
+        candidate.relative_to(resolved_root)
+        if candidate == resolved_root:
+            return None
+        return candidate
+    except (OSError, ValueError):
+        return None
+
+
+def _safe_unlink_rel_path(files_root: Path, rel_path: str) -> bool:
+    """受控尽力删盘（捕获 OSError/WinError 32 仅记日志，绝不阻断已提交事务）。"""
+    target = _resolve_contained_path(files_root, rel_path)
+    if target is None or not target.exists():
+        return False
+    try:
+        if target.is_file():
+            target.unlink()
+            return True
+    except OSError as exc:
+        logger.warning("IM 附件删盘失败（留待日清理回收）path=%s err=%s", rel_path, exc)
+    return False
