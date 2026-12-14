@@ -9,11 +9,13 @@
 - 删库走唯一删除收口：`KnowledgeGraph.remove_library_nodes` +
   `KbManager.delete_library_docs` + `QuizManager.delete_library_questions`。
 """
+import json
 import logging
 import math
 import secrets
 import sqlite3
 import threading
+from collections import Counter
 from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
@@ -28,6 +30,109 @@ logger = logging.getLogger("ai-tutor")
 
 _USER_LOCKS_GUARD = threading.Lock()
 _USER_LOCKS: dict[tuple[str, int], threading.RLock] = {}
+
+MAX_LIBRARY_SUBJECTS = 5
+MAX_SUBJECT_LEN = 24
+
+_SAFE_SUBJECTS_JSON_EXPR = (
+    "CASE WHEN json_valid(l.subjects_json) THEN "
+    "CASE WHEN json_type(l.subjects_json) = 'array' THEN l.subjects_json ELSE '[]' END "
+    "ELSE '[]' END"
+)
+_SUBJECT_MATCH_SQL = (
+    f"(EXISTS (SELECT 1 FROM json_each({_SAFE_SUBJECTS_JSON_EXPR})"
+    f" WHERE type = 'text' AND TRIM(value) = ?)"
+    f" OR (NOT EXISTS (SELECT 1 FROM json_each({_SAFE_SUBJECTS_JSON_EXPR})"
+    f" WHERE type = 'text' AND TRIM(value) != '') AND TRIM(COALESCE(l.subject, '')) = ?))"
+)
+_SUBJECT_LIKE_SQL = (
+    f"(EXISTS (SELECT 1 FROM json_each({_SAFE_SUBJECTS_JSON_EXPR})"
+    f" WHERE type = 'text' AND value LIKE ? ESCAPE '\\')"
+    f" OR (NOT EXISTS (SELECT 1 FROM json_each({_SAFE_SUBJECTS_JSON_EXPR})"
+    f" WHERE type = 'text' AND TRIM(value) != '')"
+    f" AND COALESCE(l.subject, '') LIKE ? ESCAPE '\\'))"
+)
+
+
+def normalize_library_subjects(
+    subjects: Optional[list[str]] = None,
+    subject: Optional[str] = None,
+) -> list[str]:
+    """归一化并校验知识库学科标签（去空、保序去重、最多 5 个、单标签 ≤ 24 字符）。"""
+    if subjects is not None:
+        if isinstance(subjects, (str, bytes)) or not isinstance(subjects, (list, tuple)):
+            raise ValueError("学科标签列表必须为字符串数组")
+        deduped: list[str] = []
+        seen: set[str] = set()
+        for item in subjects:
+            if not isinstance(item, str):
+                raise ValueError("学科标签必须为字符串")
+            clean = item.strip()
+            if not clean:
+                continue
+            if len(clean) > MAX_SUBJECT_LEN:
+                raise ValueError(f"单个学科标签长度不能超过 {MAX_SUBJECT_LEN} 个字符")
+            if clean not in seen:
+                if len(deduped) >= MAX_LIBRARY_SUBJECTS:
+                    raise ValueError(f"单个知识库最多设置 {MAX_LIBRARY_SUBJECTS} 个学科标签")
+                seen.add(clean)
+                deduped.append(clean)
+        return deduped
+
+    if subject is not None:
+        if not isinstance(subject, str):
+            raise ValueError("学科标签必须为字符串")
+        clean = subject.strip()
+        if not clean:
+            return []
+        if len(clean) > MAX_SUBJECT_LEN:
+            raise ValueError(f"单个学科标签长度不能超过 {MAX_SUBJECT_LEN} 个字符")
+        return [clean]
+
+    return []
+
+
+def _apply_subject_updates(
+    updates: dict[str, Optional[str]],
+    *,
+    subject: Optional[str] = None,
+    subjects: Optional[list[str]] = None,
+) -> None:
+    """校验并写入 `subjects_json` 与兼容列 `subject`（供 update_library / publish_library 共用）。"""
+    if subjects is not None:
+        norm_subjects = normalize_library_subjects(subjects=subjects)
+    elif subject is not None:
+        norm_subjects = normalize_library_subjects(subject=subject)
+    else:
+        return
+    updates["subjects_json"] = json.dumps(norm_subjects, ensure_ascii=False)
+    updates["subject"] = norm_subjects[0] if norm_subjects else ""
+
+
+def parse_library_subjects(
+    subjects_json: Optional[str],
+    legacy_subject: Optional[str],
+) -> list[str]:
+    """安全解析 `subjects_json`；为空或非法时回落到 `[legacy_subject.strip()]`。"""
+    parsed: list[str] = []
+    seen: set[str] = set()
+    if subjects_json:
+        try:
+            raw = json.loads(subjects_json)
+        except (json.JSONDecodeError, TypeError, ValueError):
+            raw = None
+        if isinstance(raw, list):
+            for item in raw:
+                if not isinstance(item, str):
+                    continue
+                clean = item.strip()
+                if clean and clean not in seen:
+                    seen.add(clean)
+                    parsed.append(clean)
+    if parsed:
+        return parsed
+    legacy = legacy_subject.strip() if isinstance(legacy_subject, str) else ""
+    return [legacy] if legacy else []
 
 
 def _utc_iso_now() -> str:
@@ -128,7 +233,10 @@ class LibraryStore:
             node_cols = {
                 r[1] for r in conn.execute("PRAGMA table_info(nodes)").fetchall()
             }
-            if {"version", "created_by", "updated_by"} <= node_cols:
+            lib_cols = {
+                r[1] for r in conn.execute("PRAGMA table_info(libraries)").fetchall()
+            }
+            if {"version", "created_by", "updated_by"} <= node_cols and "subjects_json" in lib_cols:
                 return
         # 首次在空库或老库调用 LibraryStore 时确保全部表与迁移列齐全
         kg = KnowledgeGraph(user_id=0, data_dir=self.knowledge_dir)
@@ -168,14 +276,25 @@ class LibraryStore:
         lib_ids = [str(r["id"]) for r in rows]
         placeholders = ",".join("?" * len(lib_ids))
 
-        node_map: dict[tuple[int, str], int] = {
-            (int(r[0]), str(r[1] or "")): int(r[2] or 0)
-            for r in conn.execute(
-                f"SELECT user_id, library_id, COUNT(*) FROM nodes"
-                f" WHERE library_id IN ({placeholders}) GROUP BY user_id, library_id",
-                lib_ids,
-            ).fetchall()
-        }
+        owners = {int(r["user_id"]) for r in rows}
+        owner_ids = sorted(owners)
+        owner_placeholders = ",".join("?" * len(owner_ids))
+        node_map: dict[tuple[int, str], int] = {}
+        node_subjects_map: dict[tuple[int, str], set[str]] = {}
+        for r in conn.execute(
+            f"SELECT user_id, library_id, TRIM(COALESCE(subject, '')), COUNT(*)"
+            f" FROM nodes"
+            f" WHERE user_id IN ({owner_placeholders}) AND library_id IN ({placeholders})"
+            f" GROUP BY user_id, library_id, TRIM(COALESCE(subject, ''))",
+            (*owner_ids, *lib_ids),
+        ).fetchall():
+            if r[0] is None:
+                continue
+            key = (int(r[0]), str(r[1] or ""))
+            node_map[key] = node_map.get(key, 0) + int(r[3] or 0)
+            subj_val = str(r[2] or "").strip()
+            if subj_val:
+                node_subjects_map.setdefault(key, set()).add(subj_val)
         member_map: dict[str, int] = {
             str(r[0]): int(r[1] or 0)
             for r in conn.execute(
@@ -184,7 +303,6 @@ class LibraryStore:
                 lib_ids,
             ).fetchall()
         }
-        owners = {int(r["user_id"]) for r in rows}
         doc_by_owner: dict[int, dict[str, int]] = {}
         quiz_by_owner: dict[int, dict[str, int]] = {}
         for oid in owners:
@@ -210,6 +328,7 @@ class LibraryStore:
                 "doc_count": doc_by_owner.get(oid, {}).get(lid, 0),
                 "question_count": quiz_by_owner.get(oid, {}).get(lid, 0),
                 "member_count": 1 + member_map.get(lid, 0),
+                "node_subjects": sorted(node_subjects_map.get((oid, lid), ())),
             }
         return out
 
@@ -226,10 +345,13 @@ class LibraryStore:
     ) -> dict:
         owner_id = int(row["user_id"])
         counts = counts if counts is not None else self._counts_for(conn, owner_id, row["id"])
+        subjects = parse_library_subjects(row.get("subjects_json"), row.get("subject"))
         return {
             "id": row["id"],
             "name": row["name"],
-            "subject": row.get("subject") or "",
+            "subject": subjects[0] if subjects else "",
+            "subjects": subjects,
+            "node_subjects": list(counts.get("node_subjects") or []),
             "description": row.get("description") or "",
             "visibility": row.get("visibility") or "private",
             "is_default": bool(row.get("is_default")),
@@ -275,6 +397,7 @@ class LibraryStore:
         subject: str = "",
         description: str = "",
         *,
+        subjects: Optional[list[str]] = None,
         visibility: str = "private",
         is_default: bool = False,
         forked_from: Optional[str] = None,
@@ -286,6 +409,9 @@ class LibraryStore:
             raise ValueError("知识库名称不能为空")
         if visibility not in ("private", "public"):
             raise ValueError(f"无效的可见性取值：{visibility}")
+        norm_subjects = normalize_library_subjects(subjects=subjects, subject=subject)
+        primary_subject = norm_subjects[0] if norm_subjects else ""
+        subjects_json = json.dumps(norm_subjects, ensure_ascii=False)
 
         lib_id = f"lib_{secrets.token_hex(6)}"
         now_iso = _utc_iso_now()
@@ -300,17 +426,18 @@ class LibraryStore:
                 conn.execute(
                     """
                     INSERT INTO libraries (
-                        id, user_id, name, subject, description, visibility, is_default,
+                        id, user_id, name, subject, subjects_json, description, visibility, is_default,
                         forked_from, forked_from_name, forked_from_owner,
                         published_at, created_at, updated_at
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         lib_id,
                         user_id,
                         clean_name,
-                        (subject or "").strip(),
+                        primary_subject,
+                        subjects_json,
                         (description or "").strip(),
                         visibility,
                         1 if is_default else 0,
@@ -385,8 +512,8 @@ class LibraryStore:
                 """
                 params: list = [user_id]
                 if subj:
-                    owned_sql += " AND l.subject = ?"
-                    params.append(subj)
+                    owned_sql += f" AND {_SUBJECT_MATCH_SQL}"
+                    params.extend([subj, subj])
                 owned_sql += " ORDER BY l.is_default DESC, l.updated_at DESC, l.rowid DESC"
                 for r in conn.execute(owned_sql, params).fetchall():
                     rows.append((dict(r), "owner"))
@@ -401,8 +528,8 @@ class LibraryStore:
                 """
                 params = [user_id, user_id]
                 if subj:
-                    shared_sql += " AND l.subject = ?"
-                    params.append(subj)
+                    shared_sql += f" AND {_SUBJECT_MATCH_SQL}"
+                    params.extend([subj, subj])
                 shared_sql += " ORDER BY l.updated_at DESC, l.rowid DESC"
                 for r in conn.execute(shared_sql, params).fetchall():
                     d = dict(r)
@@ -442,17 +569,17 @@ class LibraryStore:
         *,
         name: Optional[str] = None,
         subject: Optional[str] = None,
+        subjects: Optional[list[str]] = None,
         description: Optional[str] = None,
         actor_id: Optional[int] = None,
     ) -> Optional[dict]:
-        updates: dict[str, str] = {}
+        updates: dict[str, Optional[str]] = {}
         if name is not None:
             clean = name.strip()
             if not clean:
                 raise ValueError("知识库名称不能为空")
             updates["name"] = clean
-        if subject is not None:
-            updates["subject"] = subject.strip()
+        _apply_subject_updates(updates, subject=subject, subjects=subjects)
         if description is not None:
             updates["description"] = description.strip()
         if not updates:
@@ -481,8 +608,11 @@ class LibraryStore:
         *,
         description: Optional[str] = None,
         subject: Optional[str] = None,
+        subjects: Optional[list[str]] = None,
     ) -> Optional[dict]:
         """将自有库发布到广场；已是 public 时保留原 published_at（防重复发布刷 recent 榜）。"""
+        subject_updates: dict[str, Optional[str]] = {}
+        _apply_subject_updates(subject_updates, subject=subject, subjects=subjects)
         now_iso = _utc_iso_now()
         with closing(self._connect()) as conn:
             with conn:
@@ -507,8 +637,7 @@ class LibraryStore:
                 }
                 if description is not None:
                     updates["description"] = description.strip()
-                if subject is not None:
-                    updates["subject"] = subject.strip()
+                updates.update(subject_updates)
                 set_clause = ", ".join(f"{k} = ?" for k in updates)
                 conn.execute(
                     f"UPDATE libraries SET {set_clause} WHERE id = ? AND user_id = ?",
@@ -598,8 +727,8 @@ class LibraryStore:
 
         subj = (subject or "").strip()
         if subj:
-            clauses.append("l.subject = ?")
-            params.append(subj)
+            clauses.append(_SUBJECT_MATCH_SQL)
+            params.extend([subj, subj])
 
         kw = (q or "").strip()
         if kw:
@@ -607,10 +736,10 @@ class LibraryStore:
             clauses.append(
                 "(l.name LIKE ? ESCAPE '\\'"
                 " OR l.description LIKE ? ESCAPE '\\'"
-                " OR l.subject LIKE ? ESCAPE '\\'"
+                f" OR {_SUBJECT_LIKE_SQL}"
                 " OR COALESCE(u.username, '') LIKE ? ESCAPE '\\')"
             )
-            params.extend([pattern, pattern, pattern, pattern])
+            params.extend([pattern, pattern, pattern, pattern, pattern])
 
         where_sql = " AND ".join(clauses)
         if sort == "recent":
@@ -682,18 +811,19 @@ class LibraryStore:
             }
 
     def list_public_subjects(self) -> list[dict]:
-        """统计广场公开库的学科分布（count DESC, subject ASC）。"""
+        """统计广场公开库的学科分布（每个多学科库对各去重标签分别 +1，按 count DESC, subject ASC）。"""
+        counts: Counter[str] = Counter()
         with closing(self._connect()) as conn:
             rows = conn.execute(
-                """
-                SELECT subject, COUNT(*) AS cnt
-                FROM libraries
-                WHERE visibility = 'public' AND subject != ''
-                GROUP BY subject
-                ORDER BY cnt DESC, subject ASC
-                """
+                "SELECT subject, subjects_json FROM libraries WHERE visibility = 'public'"
             ).fetchall()
-            return [{"subject": str(r["subject"]), "count": int(r["cnt"])} for r in rows]
+        for r in rows:
+            for subj in parse_library_subjects(r["subjects_json"], r["subject"]):
+                counts[subj] += 1
+        return [
+            {"subject": subj, "count": cnt}
+            for subj, cnt in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))
+        ]
 
     def _purge_library_media(
         self,

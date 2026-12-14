@@ -33,7 +33,15 @@ from app.core.kb.kb_manager import KbManager, kb_manager
 from app.core.kg.sections import clone_node_storage
 from app.core.knowledge_graph import KnowledgeGraph
 from app.core.library_migration import ensure_user_libraries
-from app.core.library_store import LibraryStore, library_store, user_library_lock
+from app.core.library_store import (
+    MAX_LIBRARY_SUBJECTS,
+    MAX_SUBJECT_LEN,
+    LibraryStore,
+    library_store,
+    normalize_library_subjects,
+    parse_library_subjects,
+    user_library_lock,
+)
 from app.core.quiz.quiz_store import QuizManager, quiz_manager
 from app.core.rag.chunker import chunk_markdown
 from app.core.rag.manager import RagManager, rag_manager
@@ -872,12 +880,27 @@ def _copy_rag_indexes(
     return graph_chunks_copied, doc_chunks_copied
 
 
+def _clamp_inherited_subjects(raw_subjects: list[str]) -> list[str]:
+    """Fork 继承老库学科时安全截断并保序去重（防存量 >24 字或 >5 项阻断 Fork）。"""
+    out: list[str] = []
+    seen: set[str] = set()
+    for tag in raw_subjects:
+        clamped = tag[:MAX_SUBJECT_LEN].strip()
+        if clamped and clamped not in seen:
+            seen.add(clamped)
+            out.append(clamped)
+            if len(out) >= MAX_LIBRARY_SUBJECTS:
+                break
+    return out
+
+
 def fork_library(
     *,
     source_library_id: str,
     dst_uid: int,
     name: Optional[str] = None,
     description: Optional[str] = None,
+    subjects: Optional[list[str]] = None,
     idempotency_key: Optional[str] = None,
     store: Optional[LibraryStore] = None,
     kb_mgr: Optional[KbManager] = None,
@@ -886,6 +909,9 @@ def fork_library(
     _meta_out: Optional[dict[str, bool]] = None,
 ) -> dict:
     """将源知识库深拷贝为目标用户的全新私有库（同步阻塞，API 层经 asyncio.to_thread 调用）。"""
+    override_subjects = (
+        normalize_library_subjects(subjects=subjects) if subjects is not None else None
+    )
     lib_store = store if store is not None else library_store
     # 优先沿用注入的 store 持有的 kb/quiz 管理器，确保拷贝、计数与回滚始终命中同一数据根
     if kb_mgr is not None:
@@ -973,10 +999,17 @@ def fork_library(
             if description is not None
             else (src_raw.get("description") or "")
         )
+        final_subjects = (
+            override_subjects
+            if override_subjects is not None
+            else _clamp_inherited_subjects(
+                parse_library_subjects(src_raw.get("subjects_json"), src_raw.get("subject"))
+            )
+        )
         dst_lib = lib_store.create_library(
             user_id=dst_uid,
             name=final_name,
-            subject=src_raw.get("subject") or "",
+            subjects=final_subjects,
             description=final_desc,
             visibility="private",
             is_default=False,

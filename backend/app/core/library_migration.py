@@ -17,6 +17,7 @@ from contextlib import closing
 from typing import Optional
 
 from app.core.library_store import (
+    MAX_SUBJECT_LEN,
     LibraryStore,
     library_store as default_library_store,
     user_library_lock,
@@ -125,7 +126,10 @@ def _ensure_user_libraries_locked(user_id: int, active_store: LibraryStore) -> s
     for subj in legacy_subjects:
         if subj not in subject_to_lib:
             created = active_store.create_library(
-                user_id=user_id, name=subj, subject=subj, is_default=False
+                user_id=user_id,
+                name=subj[:100].strip() or DEFAULT_LIBRARY_NAME,
+                subject=subj[:MAX_SUBJECT_LEN].strip(),
+                is_default=False,
             )
             subject_to_lib[subj] = created["id"]
 

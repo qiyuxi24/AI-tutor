@@ -158,6 +158,7 @@ class _SchemaMixin:
                     user_id           INTEGER NOT NULL REFERENCES users(id),
                     name              TEXT NOT NULL,
                     subject           TEXT NOT NULL DEFAULT '',
+                    subjects_json     TEXT NOT NULL DEFAULT '[]',
                     description       TEXT NOT NULL DEFAULT '',
                     visibility        TEXT NOT NULL DEFAULT 'private',
                     is_default        INTEGER NOT NULL DEFAULT 0,
@@ -356,6 +357,15 @@ class _SchemaMixin:
                 """)
                 self._conn.execute("DROP TABLE node_aliases")
                 self._conn.execute("ALTER TABLE node_aliases_new RENAME TO node_aliases")
+
+        # libraries 自动补列（多学科知识库：保留旧 subject 列 100% 向后兼容）
+        lib_cols = {r[1] for r in self._conn.execute("PRAGMA table_info(libraries)").fetchall()}
+        for col_name, col_def in (
+            ("subjects_json", "TEXT NOT NULL DEFAULT '[]'"),
+        ):
+            if col_name not in lib_cols:
+                with self._conn:
+                    self._conn.execute(f"ALTER TABLE libraries ADD COLUMN {col_name} {col_def}")
 
         # libraries / library_members 索引（放迁移末尾，保证老库补建表后也建齐索引）
         with self._conn:
