@@ -1,4 +1,4 @@
-"""即时通讯核心 API 路由（`/api/v1/im/*`，`im-core` 18 个端点）。
+"""即时通讯 API 路由（`/api/v1/im/*`，含 `im-core` 18 端点 + `im-messages-realtime` 6 端点）。
 
 接口清单：
   GET    /im/users/search                       - 搜索活跃非系统用户（含好友/申请/隐私状态，限流）
@@ -19,17 +19,30 @@
   POST   /im/conversations/{conv_id}/members    - 自建群拉人（陌生人隐私原子拦截）
   DELETE /im/conversations/{conv_id}/members/{member_user_id} - 主动退群（含确定性继承/解散）或群主踢人
   DELETE /im/conversations/{conv_id}            - 群主解散自建群
+  GET    /im/conversations/{conv_id}/messages   - 拉取会话消息（互斥分页 / recalled_ids / 动态引用）
+  POST   /im/conversations/{conv_id}/messages   - 发送 5 类消息（幂等 / 限流 / 卡片鉴权 / @提及）
+  POST   /im/conversations/{conv_id}/read       - 单调更新已读游标并多端同步 read_synced
+  POST   /im/messages/{msg_id}/recall           - 撤回消息（120s / 群主不限时 / 重算 @我）
+  POST   /im/attachments                        - 64KB 流式安全附件上传（限流 / Pillow 25MP）
+  GET    /im/attachments/{attachment_id}        - 鉴权附件下载（nosniff / CSP sandbox / RFC 5987）
 """
 from __future__ import annotations
 
+import asyncio
+from pathlib import Path
 from typing import Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
-from fastapi.responses import JSONResponse
+from fastapi import APIRouter, Body, Depends, File, Form, HTTPException, Query, Response, UploadFile, status
+from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field
 
 from app.core.auth import get_current_user
 from app.core.error_codes import ErrorCode, log_error
+from app.core.im.attachments import (
+    STREAM_CHUNK_SIZE,
+    _unlink_quiet,
+    build_content_disposition,
+)
 from app.core.im.store import (
     ImError,
     ImPrivacyBlockedError,
@@ -38,8 +51,10 @@ from app.core.im.store import (
 )
 from app.core.rate_limiter import (
     RateLimiter,
+    im_attachment_limiter,
     im_friend_req_limiter,
     im_group_create_limiter,
+    im_message_limiter,
     im_search_limiter,
 )
 
@@ -80,6 +95,23 @@ class RenameGroupRequest(BaseModel):
 class AddGroupMembersRequest(BaseModel):
     user_ids: list[int] = Field(default_factory=list)
     usernames: list[str] = Field(default_factory=list)
+
+
+class SendMessageRequest(BaseModel):
+    msg_type: str = "text"
+    content: Optional[str] = ""
+    attachment_id: Optional[str] = None
+    library_id: Optional[str] = None
+    node_id: Optional[str] = None
+    payload: Optional[dict] = None
+    reply_to_id: Optional[str] = None
+    mention_user_ids: list[int] = Field(default_factory=list)
+    mention_all: bool = False
+    client_msg_id: Optional[str] = None
+
+
+class MarkReadRequest(BaseModel):
+    last_read_seq: Optional[int] = None
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -362,3 +394,207 @@ def dissolve_im_group(
         return im_store.dissolve_group(user_id, conv_id)
     except ImError as exc:
         return _handle_im_error(exc, user_id=user_id)
+
+
+# ══════════════════════════════════════════════════════════════════
+#  消息拉取、发送、已读与撤回（im-messages-realtime）
+# ══════════════════════════════════════════════════════════════════
+
+
+def _resolve_opt_field(top_val: Optional[str], payload: Optional[dict], key: str) -> Optional[str]:
+    top_clean = (top_val or "").strip() or None
+    nested_raw = payload.get(key) if isinstance(payload, dict) else None
+    nested_clean = (str(nested_raw).strip() or None) if nested_raw is not None else None
+    if top_clean and nested_clean and top_clean != nested_clean:
+        raise ImError(
+            ErrorCode.IM_INVALID_OPERATION,
+            f"请求字段 {key} 与 payload.{key} 不一致",
+            status_code=400,
+        )
+    return top_clean or nested_clean
+
+
+@router.get("/conversations/{conv_id}/messages")
+def list_im_messages(
+    conv_id: str,
+    before_seq: Optional[int] = Query(default=None),
+    after_seq: Optional[int] = Query(default=None),
+    limit: int = Query(default=30, ge=1, le=100),
+    user_id: int = Depends(get_current_user),
+):
+    """拉取会话消息（before_seq / after_seq 互斥，附带最近 100 条 recalled_ids 与动态 reply_to）。"""
+    try:
+        return im_store.list_messages(
+            user_id,
+            conv_id,
+            before_seq=before_seq,
+            after_seq=after_seq,
+            limit=limit,
+        )
+    except ImError as exc:
+        return _handle_im_error(exc, user_id=user_id)
+
+
+@router.post("/conversations/{conv_id}/messages")
+def send_im_message(
+    conv_id: str,
+    req: SendMessageRequest,
+    response: Response,
+    user_id: int = Depends(get_current_user),
+):
+    """发送 5 类消息（限流 im_message_limiter，支持 client_msg_id 幂等返回 200 / 新建 201）。"""
+    _check_rate_limit(im_message_limiter, user_id)
+    try:
+        eff_att_id = _resolve_opt_field(req.attachment_id, req.payload, "attachment_id")
+        eff_lib_id = _resolve_opt_field(req.library_id, req.payload, "library_id")
+        eff_node_id = _resolve_opt_field(req.node_id, req.payload, "node_id")
+        msg_dto, created = im_store.send_message(
+            user_id,
+            conv_id,
+            msg_type=req.msg_type,
+            content=req.content,
+            attachment_id=eff_att_id,
+            library_id=eff_lib_id,
+            node_id=eff_node_id,
+            reply_to_id=req.reply_to_id,
+            mention_user_ids=req.mention_user_ids,
+            mention_all=req.mention_all,
+            client_msg_id=req.client_msg_id,
+        )
+        response.status_code = status.HTTP_201_CREATED if created else status.HTTP_200_OK
+        return {"message": msg_dto}
+    except ImError as exc:
+        return _handle_im_error(exc, user_id=user_id)
+
+
+@router.post("/conversations/{conv_id}/read")
+def mark_im_conversation_read(
+    conv_id: str,
+    req: Optional[MarkReadRequest] = Body(default=None),
+    user_id: int = Depends(get_current_user),
+):
+    """单调推进已读位点并向当前用户其他在线端推送 read_synced。"""
+    try:
+        return im_store.mark_read(
+            user_id,
+            conv_id,
+            last_read_seq=req.last_read_seq if req is not None else None,
+        )
+    except ImError as exc:
+        return _handle_im_error(exc, user_id=user_id)
+
+
+@router.post("/messages/{msg_id}/recall")
+def recall_im_message(
+    msg_id: str,
+    user_id: int = Depends(get_current_user),
+):
+    """撤回消息（发送者 120s 内，群主/协作群主不限时；DB 先提交后尽力删盘并重算 @我 位点）。"""
+    try:
+        return im_store.recall_message(user_id, msg_id)
+    except ImError as exc:
+        return _handle_im_error(exc, user_id=user_id)
+
+
+# ══════════════════════════════════════════════════════════════════
+#  流式安全附件上传与鉴权下载（im-messages-realtime）
+# ══════════════════════════════════════════════════════════════════
+
+
+def _open_temp_upload_file(conv_dir: Path, temp_path: Path):
+    conv_dir.mkdir(parents=True, exist_ok=True)
+    return open(temp_path, "wb")
+
+
+@router.post("/attachments", status_code=status.HTTP_201_CREATED)
+async def upload_im_attachment(
+    conversation_id: str = Form(...),
+    file: UploadFile = File(...),
+    kind: str = Form(default="auto"),
+    user_id: int = Depends(get_current_user),
+):
+    """64 KB 流式安全上传附件（图片 10 MB + Pillow 25MP 校验；文件 20 MB 安全白名单）。"""
+    _check_rate_limit(im_attachment_limiter, user_id)
+    try:
+        prepared = await asyncio.to_thread(
+            im_store.prepare_attachment_upload,
+            user_id,
+            conversation_id,
+            raw_filename=file.filename,
+            kind=kind,
+        )
+    except ImError as exc:
+        await file.close()
+        return _handle_im_error(exc, user_id=user_id)
+
+    out = None
+    total_bytes = 0
+    try:
+        out = await asyncio.to_thread(
+            _open_temp_upload_file, prepared.conv_dir, prepared.temp_path
+        )
+        while True:
+            chunk = await file.read(STREAM_CHUNK_SIZE)
+            if not chunk:
+                break
+            total_bytes += len(chunk)
+            if total_bytes > prepared.max_bytes:
+                raise ImError(
+                    ErrorCode.IM_ATTACHMENT_INVALID,
+                    "附件大小超过限制",
+                    status_code=413,
+                )
+            await asyncio.to_thread(out.write, chunk)
+        await asyncio.to_thread(out.close)
+        out = None
+        return await asyncio.to_thread(
+            im_store.finalize_attachment_upload, prepared, size_bytes=total_bytes
+        )
+    except ImError as exc:
+        if out is not None:
+            await asyncio.to_thread(out.close)
+            out = None
+        await asyncio.to_thread(_unlink_quiet, prepared.temp_path)
+        return _handle_im_error(exc, user_id=user_id)
+    except BaseException:
+        if out is not None:
+            try:
+                out.close()
+            except OSError:
+                pass
+            out = None
+        _unlink_quiet(prepared.temp_path)
+        raise
+    finally:
+        if out is not None:
+            try:
+                out.close()
+            except OSError:
+                pass
+        await file.close()
+
+
+@router.get("/attachments/{attachment_id}")
+def download_im_attachment(
+    attachment_id: str,
+    download: int = Query(default=0),
+    user_id: int = Depends(get_current_user),
+):
+    """鉴权下载附件（强制 nosniff + CSP sandbox + 非图片或 download=1 时 RFC 5987 attachment）。"""
+    try:
+        resolved = im_store.resolve_attachment_download(user_id, attachment_id)
+    except ImError as exc:
+        return _handle_im_error(exc, user_id=user_id)
+
+    headers = {
+        "X-Content-Type-Options": "nosniff",
+        "Content-Security-Policy": "default-src 'none'; sandbox",
+        "Cache-Control": "private, max-age=3600",
+    }
+    if resolved.kind != "image" or int(download) == 1:
+        headers["Content-Disposition"] = build_content_disposition(resolved.filename)
+    return FileResponse(
+        path=resolved.file_path,
+        media_type=resolved.mime_type,
+        headers=headers,
+    )

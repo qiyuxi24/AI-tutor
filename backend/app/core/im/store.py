@@ -1,10 +1,12 @@
 """即时通讯核心存储装配层（`ImStore` + 模块单例 `im_store`）。
 
-按仓库 `core/kg/` Mixin 惯例拆分为 4 个聚焦模块：
+按仓库 `core/kg/` Mixin 惯例拆分为聚焦模块：
 - `schema.py`         — 7 表建表与 SQLite 连接/PRAGMA/初始化缓存
 - `knowledge_ro.py`   — `knowledge.db` 只读查询（用户与知识库真值源）
 - `friends.py`        — 用户搜索、隐私设置与好友生命周期
 - `conversations.py`  — `dm` / `group` / `library_group` 会话与成员管理
+- `attachments.py`    — 流式安全附件上传、鉴权下载与孤儿清理
+- `messages.py`       — 5 类消息、分页、卡片快照、@提及、撤回与已读同步
 """
 from __future__ import annotations
 
@@ -23,14 +25,22 @@ from app.core.im._common import (
     canonical_pair,
     dm_pair_key,
 )
+from app.core.im.attachments import _AttachmentsMixin
 from app.core.im.conversations import _ConversationsMixin
 from app.core.im.friends import _FriendsMixin
 from app.core.im.knowledge_ro import _KnowledgeRoMixin
+from app.core.im.messages import _MessagesMixin
 from app.core.im.schema import connect_im_db
 from app.core.library_store import LibraryStore
 
 
-class ImStore(_KnowledgeRoMixin, _FriendsMixin, _ConversationsMixin):
+class ImStore(
+    _KnowledgeRoMixin,
+    _FriendsMixin,
+    _ConversationsMixin,
+    _AttachmentsMixin,
+    _MessagesMixin,
+):
     """IM 存储层与核心业务入口（支持注入 `im_dir` / `knowledge_dir` / `library_store`）。"""
 
     def __init__(
@@ -103,6 +113,12 @@ class ImStore(_KnowledgeRoMixin, _FriendsMixin, _ConversationsMixin):
 # 模块级默认单例（测试通过 conftest.py::_isolate_im_store 自动隔离）
 im_store = ImStore()
 
+
+def prune_orphan_attachments() -> int:
+    """`main.py::_JOBS` 每日/启动清理入口（委托当前活跃 `im_store` 单例，返回 int）。"""
+    return im_store.prune_orphan_attachments()
+
+
 __all__ = [
     "DELETED_USER_NAME",
     "ImError",
@@ -113,4 +129,5 @@ __all__ = [
     "canonical_pair",
     "dm_pair_key",
     "im_store",
+    "prune_orphan_attachments",
 ]
