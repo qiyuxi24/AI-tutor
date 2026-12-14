@@ -490,10 +490,43 @@ def test_seed_plaza_libraries_script_dry_run_and_idempotent_apply(tmp_path):
     finally:
         kg.close()
 
+    # 校验示范题选项严格遵循 QuestionOption 规范（value=A/B/C/D，label=正文，answer 命中 value）
+    for lib_spec in seeder.SEED_LIBRARIES:
+        for qspec in lib_spec["quizzes"]:
+            opt_values = [o["value"] for o in qspec["options"]]
+            assert qspec["answer"][0] in opt_values
+            if qspec["type"] == "single":
+                assert opt_values == ["A", "B", "C", "D"]
+                assert all(o["label"] != o["value"] for o in qspec["options"])
+
     # 再次 apply 幂等跳过
     res2 = seeder.seed_plaza(data_root=tmp_path, apply=True)
     assert len(res2["created"]) == 0
     assert len(res2["skipped"]) == 3
+
+
+def test_seed_plaza_default_data_root_uses_storage_data_root(tmp_path, monkeypatch):
+    """回归：不传 --data-root 时使用 storage.DATA_ROOT 与 storage.*_dir()，不再误调 storage.data_root()"""
+    import sys
+    from pathlib import Path
+    from app.core import storage
+
+    scripts_dir = str(Path(__file__).resolve().parents[1] / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    import seed_plaza_libraries as seeder
+
+    monkeypatch.setattr(storage, "DATA_ROOT", tmp_path)
+    monkeypatch.setattr(storage, "LEGACY_BACKEND_DATA_ROOT", tmp_path / "_no_legacy")
+    res = seeder.seed_plaza(apply=False)
+    assert res["applied"] is False
+    assert Path(res["data_root"]) == tmp_path
+    assert len(res["planned"]) == 3
+
+    applied = seeder.seed_plaza(apply=True)
+    assert applied["applied"] is True
+    assert len(applied["created"]) == 3
+    assert (tmp_path / "knowledge" / "knowledge.db").exists()
 
 
 def test_plaza_official_login_never_returns_500(fork_env, monkeypatch):

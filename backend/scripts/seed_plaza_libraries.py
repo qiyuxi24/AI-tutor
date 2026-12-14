@@ -129,10 +129,10 @@ SEED_LIBRARIES: list[dict] = [
                 "type": "single",
                 "question": "使用洛必达法则求极限时，下列哪项是必须满足的前提？",
                 "options": [
-                    {"label": "A", "value": "待求极限属于 0/0 或 ∞/∞ 型未定式"},
-                    {"label": "B", "value": "函数在整个实数轴上处处连续"},
-                    {"label": "C", "value": "分子分母均为多项式函数"},
-                    {"label": "D", "value": "分母在极限点处的函数值非零"},
+                    {"value": "A", "label": "待求极限属于 0/0 或 ∞/∞ 型未定式"},
+                    {"value": "B", "label": "函数在整个实数轴上处处连续"},
+                    {"value": "C", "label": "分子分母均为多项式函数"},
+                    {"value": "D", "label": "分母在极限点处的函数值非零"},
                 ],
                 "answer": ["A"],
                 "analysis": "洛必达法则仅适用于 0/0 或 ∞/∞ 未定式，且要求去心邻域内可导、分母导数非零。",
@@ -155,10 +155,10 @@ SEED_LIBRARIES: list[dict] = [
                 "type": "single",
                 "question": "重要极限 lim(x->0) sin(x)/x 的值等于？",
                 "options": [
-                    {"label": "A", "value": "0"},
-                    {"label": "B", "value": "1"},
-                    {"label": "C", "value": "e"},
-                    {"label": "D", "value": "不存在"},
+                    {"value": "A", "label": "0"},
+                    {"value": "B", "label": "1"},
+                    {"value": "C", "label": "e"},
+                    {"value": "D", "label": "不存在"},
                 ],
                 "answer": ["B"],
                 "analysis": "由夹逼准则可证第一重要极限为 1。",
@@ -253,10 +253,10 @@ SEED_LIBRARIES: list[dict] = [
                 "type": "single",
                 "question": "使用最小堆优化的 Dijkstra 算法适用于哪种图？",
                 "options": [
-                    {"label": "A", "value": "所有边权均非负的图"},
-                    {"label": "B", "value": "含负权边但无负环的图"},
-                    {"label": "C", "value": "仅限无向无权图"},
-                    {"label": "D", "value": "仅限有向无环图（DAG）"},
+                    {"value": "A", "label": "所有边权均非负的图"},
+                    {"value": "B", "label": "含负权边但无负环的图"},
+                    {"value": "C", "label": "仅限无向无权图"},
+                    {"value": "D", "label": "仅限有向无环图（DAG）"},
                 ],
                 "answer": ["A"],
                 "analysis": "Dijkstra 的贪心选择前提是边权非负，否则已确定最短路的节点可能被后续负权路径刷新。",
@@ -267,10 +267,10 @@ SEED_LIBRARIES: list[dict] = [
                 "type": "single",
                 "question": "对一棵合法的二叉搜索树（BST）进行哪种遍历可以得到有序序列？",
                 "options": [
-                    {"label": "A", "value": "前序遍历"},
-                    {"label": "B", "value": "中序遍历"},
-                    {"label": "C", "value": "后序遍历"},
-                    {"label": "D", "value": "层序遍历"},
+                    {"value": "A", "label": "前序遍历"},
+                    {"value": "B", "label": "中序遍历"},
+                    {"value": "C", "label": "后序遍历"},
+                    {"value": "D", "label": "层序遍历"},
                 ],
                 "answer": ["B"],
                 "analysis": "BST 满足左子树 < 根 < 右子树，中序遍历（左根右）必然输出递增序列。",
@@ -363,10 +363,10 @@ SEED_LIBRARIES: list[dict] = [
                 "type": "single",
                 "question": "以下哪一项不属于产生死锁的四个必要条件？",
                 "options": [
-                    {"label": "A", "value": "互斥条件"},
-                    {"label": "B", "value": "不可剥夺条件"},
-                    {"label": "C", "value": "循环等待条件"},
-                    {"label": "D", "value": "时间片轮转条件"},
+                    {"value": "A", "label": "互斥条件"},
+                    {"value": "B", "label": "不可剥夺条件"},
+                    {"value": "C", "label": "循环等待条件"},
+                    {"value": "D", "label": "时间片轮转条件"},
                 ],
                 "answer": ["D"],
                 "analysis": "死锁四条件为互斥、占有且等待、不可剥夺、循环等待；时间片轮转属于 CPU 调度策略。",
@@ -504,7 +504,18 @@ def seed_plaza(
     with_embeddings: bool = False,
 ) -> dict:
     """预置 3 个广场公开示范库；`apply=False` 为纯预览 dry-run，不写磁盘。"""
-    root = Path(data_root) if data_root is not None else storage.data_root()
+    if data_root is not None:
+        root = Path(data_root)
+        kg_dir = root / "knowledge"
+        kb_dir = root / "kb"
+        quiz_dir = root / "quiz"
+        rag_dir = root / "rag"
+    else:
+        root = storage.DATA_ROOT
+        kg_dir = storage.knowledge_dir()
+        kb_dir = storage.kb_dir()
+        quiz_dir = storage.quiz_dir()
+        rag_dir = storage.rag_dir()
     planned = [
         {
             "name": spec["name"],
@@ -523,11 +534,6 @@ def seed_plaza(
             "created": [],
             "skipped": [],
         }
-
-    kg_dir = root / "knowledge"
-    kb_dir = root / "kb"
-    quiz_dir = root / "quiz"
-    rag_dir = root / "rag"
 
     seed_uid = _ensure_seed_user(kg_dir)
     kb_mgr = KbManager(data_dir=kb_dir)
