@@ -56,19 +56,24 @@ async function handleUnauthorized() {
   // ponytail: 不比对"请求发出时用的 token"，并发旧请求的 401 会把刚换来的新 token
   // 也清掉一次（代价 = 多一次重载，不会坏）。要消除就把请求时的 token 记进
   // config，401 时比对不一致直接忽略。
+  let hadSession = Boolean(localStorage.getItem('ai_tutor_token'))
   localStorage.removeItem('ai_tutor_token')
   localStorage.removeItem('ai_tutor_user')
   try {
     // 动态 import 打断 api ↔ store 的静态循环依赖（调用时两边都已加载完毕）
     const { useAuthStore } = await import('../stores/authStore.js')
-    useAuthStore().logout()
+    const authStore = useAuthStore()
+    if (authStore.isLoggedIn) hadSession = true
+    authStore.logout()
   } catch {
-    // 无活跃 pinia 的场合忽略：localStorage 已清，下面重载即可
+    // 无活跃 pinia 的场合忽略：localStorage 已清，下面按需重载即可
   }
-  // ponytail: 直接整体重载，复用 HomeView.onMounted 的登录墙；代价是丢掉页面上
-  // 未提交的编辑状态。要避免就改成 authStore 暴露响应式标志、由 HomeView 监听。
-  // 不会死循环：localStorage 已清空 → 重载后 ensureSession 立即 false → 只弹墙，不再发请求。
-  window.location.reload()
+  // 仅在原先确实持有会话（localStorage token 或 Pinia 登录态）时整页重载回到登录墙：
+  //   - 未登录态误发请求返回 401（两端均空）→ 绝不 reload，杜绝无限刷新死循环；
+  //   - 另一标签页清了 localStorage、本页 Pinia 仍登录 → 触发一次 reload 回到登录墙。
+  if (hadSession) {
+    window.location.reload()
+  }
 }
 
 // ═══ 请求拦截器：自动附加 JWT token 与库作用域 X-Library-Id ═══

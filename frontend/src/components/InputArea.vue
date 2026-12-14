@@ -16,9 +16,10 @@
  * 底层（`conv.selection`）本来就只有一份 —— 重复的只是入口。多选靠面板里逐行点、再点取消，
  * 选中数显示在 `+` 的角标和面板底部「完成（N）」上。
  */
-import { ref, computed, nextTick, onMounted } from 'vue'
+import { ref, computed, nextTick, onMounted, watch } from 'vue'
 import { getActivePinia } from 'pinia'
 import { useChatStore } from '../stores/chatStore'
+import { useAuthStore } from '../stores/authStore.js'
 import { useLibraryStore } from '../stores/libraryStore.js'
 import { listLlmModels } from '../api/index.js'
 import ContextPicker from './ContextPicker.vue'
@@ -26,7 +27,10 @@ import ModelPicker from './ModelPicker.vue'
 import AppIcon from './AppIcon.vue'
 
 const store = useChatStore()
-const libraryStore = getActivePinia() ? useLibraryStore() : null
+const pinia = getActivePinia()
+const authStore = pinia ? useAuthStore(pinia) : null
+const libraryStore = pinia ? useLibraryStore(pinia) : null
+const isLoggedIn = computed(() => (authStore ? authStore.isLoggedIn : true))
 
 const isOwnerLib = computed(() => (libraryStore ? libraryStore.isOwner : true))
 const crossLibEnabled = computed(() => (libraryStore ? libraryStore.effectiveCrossLibrary : false))
@@ -55,8 +59,14 @@ const modelOpen = ref(false)
 const modelLabel = ref('')
 
 async function loadModelLabel() {
+  // 未登录时绝不请求需鉴权的 /api/v1/llm/models，避免触发 401 刷新循环
+  if (!isLoggedIn.value) {
+    modelLabel.value = ''
+    return
+  }
   try {
     const { data } = await listLlmModels()
+    if (!isLoggedIn.value) return
     const active = (data.models || []).find((m) => m.id === data.active_id)
     modelLabel.value = active ? active.name : (data.system_default?.model || '系统默认')
   } catch {
@@ -65,6 +75,15 @@ async function loadModelLabel() {
 }
 
 onMounted(loadModelLabel)
+watch(isLoggedIn, (loggedIn) => {
+  if (loggedIn) {
+    loadModelLabel()
+  } else {
+    modelLabel.value = ''
+    modelOpen.value = false
+    pickerOpen.value = false
+  }
+})
 
 function closeModelPicker() { modelOpen.value = false }
 
@@ -202,9 +221,9 @@ function handleKeydown(e) {
             />
           </div>
 
-          <!-- 跨库检索开关胶囊（默认关闭 = 仅当前库；他人库禁用并提示「他人库只读问答」） -->
+          <!-- 跨库检索开关胶囊（默认关闭 = 仅当前库；他人库禁用并提示「他人库只读问答」；未登录/未加载库列表时隐藏） -->
           <button
-            v-if="libraryStore"
+            v-if="libraryStore && isLoggedIn && libraryStore.loaded"
             type="button"
             class="cross-lib-btn"
             :class="{ active: crossLibEnabled, 'is-readonly': !isOwnerLib }"

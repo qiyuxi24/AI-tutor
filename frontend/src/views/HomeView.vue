@@ -461,6 +461,13 @@ watch(() => libraryStore.libraryEpoch, () => {
   sourceHighlight.value = null
 })
 
+// 离开图谱视图（点击活动栏切去出题/广场/知识库/对话等）自动关闭节点详情弹窗
+watch(viewMode, (v) => {
+  if (v !== 'graph' && nodeDetailVisible.value) {
+    closeNodeDetail()
+  }
+})
+
 // 用户手动切到别的学科 → 高亮节点不在画布上了，清掉（程序自己切到 subject 的那次不触发）
 watch(() => store.currentSubject, (s) => {
   if (sourceHighlight.value && s && s !== sourceHighlight.value.subject) {

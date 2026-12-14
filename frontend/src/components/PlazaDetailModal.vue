@@ -65,6 +65,52 @@ const flatKbTree = computed(() => {
   return out
 })
 
+const kbFileCount = computed(
+  () => flatKbTree.value.filter((item) => item.type !== 'folder').length,
+)
+
+function hasLeadingOptionKey(content, key) {
+  if (!content || !key) return false
+  return (
+    content.startsWith(`${key}.`) ||
+    content.startsWith(`${key}、`) ||
+    content.startsWith(`${key} `) ||
+    content.startsWith(`${key})`) ||
+    content.startsWith(`${key}）`)
+  )
+}
+
+/**
+ * 兼容后端样例题选项的全部形态（与 Android LibraryDtos.kt 对齐）：
+ *   - 规范单选/多选（schema.py）：{ value: "A", label: "选项正文" } -> "A. 选项正文"
+ *   - 规范判断：{ label: "正确", value: "正确" } -> "正确"
+ *   - 兼容历史倒置形态：{ label: "A", value: "选项正文" } / { label: "C", value: "e" } -> "A. 选项正文" / "C. e"
+ *   - 兼容 text 键或纯字符串：{ label: "A", text: "AVL 树" } -> "A. AVL 树"
+ */
+function formatQuizOption(opt) {
+  if (typeof opt === 'string') return opt
+  if (!opt || typeof opt !== 'object') return ''
+  const label = String(opt.label ?? '').trim()
+  const text = String(opt.text ?? '').trim()
+  const value = String(opt.value ?? '').trim()
+  if (text) {
+    const prefix = label || value
+    return prefix && prefix !== text && !hasLeadingOptionKey(text, prefix)
+      ? `${prefix}. ${text}`
+      : text
+  }
+  if (label && value) {
+    if (label === value) return label
+    if (hasLeadingOptionKey(label, value)) return label
+    if (hasLeadingOptionKey(value, label)) return value
+    const valueIsKey =
+      (/^[A-Z]$/.test(value) && !/^[A-Z]$/.test(label)) ||
+      (value.length <= 3 && label.length > value.length && !/^[A-Z]$/.test(label))
+    return valueIsKey ? `${value}. ${label}` : `${label}. ${value}`
+  }
+  return value || label
+}
+
 const QUIZ_TYPE_LABELS = {
   single: '单选',
   multiple: '多选',
@@ -215,7 +261,7 @@ async function handleOpenExistingFork() {
             @click="activeTab = 'kb'"
           >
             <AppIcon name="folder" :size="14" />
-            <span>参考资料 ({{ flatKbTree.length }})</span>
+            <span>参考资料 ({{ kbFileCount }})</span>
           </button>
           <button
             type="button"
@@ -287,7 +333,7 @@ async function handleOpenExistingFork() {
               <p class="pd-quiz-question">{{ q.question }}</p>
               <ul v-if="q.options?.length" class="pd-quiz-opts">
                 <li v-for="(opt, i) in q.options" :key="i">
-                  {{ typeof opt === 'string' ? opt : (opt.label || opt.text || opt.value) }}
+                  {{ formatQuizOption(opt) }}
                 </li>
               </ul>
             </li>

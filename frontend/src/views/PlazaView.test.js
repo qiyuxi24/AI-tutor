@@ -109,7 +109,25 @@ const PLAZA_DETAIL = {
       id: 101,
       type: 'single',
       question: '满二叉树第 k 层最多有多少个节点？',
-      options: [{ label: 'A. 2^(k-1)', value: 'A' }, { label: 'B. 2^k', value: 'B' }],
+      options: [
+        { value: 'A', label: '时间复杂度为 O(n)' },
+        { value: 'B', label: 'AVL 树' },
+        { label: 'C', value: 'e' },
+        { label: 'D', text: 'AVL 平衡因子' },
+        'E. 纯字符串选项',
+        null,
+      ],
+      knowledge_point: 'n_tree',
+      difficulty: 'easy',
+    },
+    {
+      id: 102,
+      type: 'judge',
+      question: '满二叉树一定是完全二叉树。',
+      options: [
+        { label: '正确', value: '正确' },
+        { label: '错误', value: '错误' },
+      ],
       knowledge_point: 'n_tree',
       difficulty: 'easy',
     },
@@ -278,22 +296,30 @@ describe('PlazaDetailModal 只读预览与一键 Fork 切库', () => {
     expect(dialog.textContent).toContain('二叉搜索树')
     expect(dialog.textContent).toContain('先修')
 
-    // 切到「参考资料」Tab
+    // 切到「参考资料」Tab：计数仅统计文件数（1），不把目录节点算成资料数
     const kbTab = [...dialog.querySelectorAll('[role="tab"]')].find((t) =>
       t.textContent.includes('参考资料')
     )
+    expect(kbTab.textContent).toContain('参考资料 (1)')
     kbTab.click()
     await flush()
     expect(dialog.textContent).toContain('第三章 树')
     expect(dialog.textContent).toContain('二叉树笔记.md')
 
-    // 切到「样例题目」Tab -> 必须渲染真实字段 question
+    // 切到「样例题目」Tab -> 必须兼容规范 {value,label}、字母前缀正文、倒置 {label,value}、text 键与判断题
     const quizTab = [...dialog.querySelectorAll('[role="tab"]')].find((t) =>
       t.textContent.includes('样例题目')
     )
     quizTab.click()
     await flush()
     expect(dialog.textContent).toContain('满二叉树第 k 层最多有多少个节点？')
+    expect(dialog.textContent).toContain('A. 时间复杂度为 O(n)')
+    expect(dialog.textContent).toContain('B. AVL 树')
+    expect(dialog.textContent).toContain('C. e')
+    expect(dialog.textContent).toContain('D. AVL 平衡因子')
+    expect(dialog.textContent).toContain('E. 纯字符串选项')
+    expect(dialog.textContent).not.toContain('时间复杂度为 O(n). A')
+    expect(dialog.textContent).not.toContain('正确. 正确')
 
     // 点击「一键 Fork 到我的库」
     const forkBtn = [...dialog.querySelectorAll('button')].find((b) =>

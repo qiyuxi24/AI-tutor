@@ -682,8 +682,6 @@ onMounted(() => {
           </div>
         </header>
 
-        <ReadOnlyForkBanner v-if="!canStudy" class="quiz-fork-banner" />
-
         <!-- 出题配置 -->
         <section class="quiz-config">
           <div class="cfg-row">
@@ -1055,10 +1053,6 @@ onMounted(() => {
 .qc-header-main {
   flex: 1;
   min-width: 0;
-}
-
-.quiz-fork-banner {
-  margin-bottom: 14px;
 }
 
 .quiz-fork-dialog {
