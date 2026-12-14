@@ -1,11 +1,16 @@
 package com.example.myapplication.data.remote
 
+import com.example.myapplication.data.remote.dto.CreateLibraryRequestDto
 import com.example.myapplication.data.remote.dto.ForkLibraryRequestDto
 import com.example.myapplication.data.remote.dto.ForkLibraryResponseDto
 import com.example.myapplication.data.remote.dto.LibraryListResponseDto
+import com.example.myapplication.data.remote.dto.LibrarySubjectPolicy
+import com.example.myapplication.data.remote.dto.LibrarySummaryDto
 import com.example.myapplication.data.remote.dto.PlazaDetailResponseDto
 import com.example.myapplication.data.remote.dto.PlazaListResponseDto
 import com.example.myapplication.data.remote.dto.PlazaSubjectsResponseDto
+import com.example.myapplication.data.remote.dto.PublishLibraryRequestDto
+import com.example.myapplication.data.remote.dto.UpdateLibraryRequestDto
 import java.net.URLEncoder
 
 /**
@@ -57,14 +62,116 @@ open class LibraryApi(private val api: ApiClient) {
             type = PlazaDetailResponseDto::class.java,
         )
 
+    open suspend fun createLibrary(
+        name: String,
+        subjects: List<String>? = null,
+        description: String = "",
+        subject: String? = null,
+    ): ApiResult<LibrarySummaryDto> {
+        val normalizedSubjects = when {
+            subjects != null -> LibrarySubjectPolicy.sanitizeForRequest(subjects)
+            !subject.isNullOrBlank() -> LibrarySubjectPolicy.sanitizeForRequest(listOf(subject))
+            else -> emptyList()
+        }
+        val request = CreateLibraryRequestDto(
+            name = name.trim(),
+            subject = normalizedSubjects.firstOrNull() ?: "",
+            subjects = normalizedSubjects,
+            description = description.trim(),
+        )
+        return api.post(
+            path = "/api/v1/libraries",
+            body = request,
+            type = LibrarySummaryDto::class.java,
+        )
+    }
+
+    open suspend fun updateLibrary(
+        libraryId: String,
+        name: String? = null,
+        subjects: List<String>? = null,
+        description: String? = null,
+        subject: String? = null,
+    ): ApiResult<LibrarySummaryDto> {
+        val normalizedSubjects = when {
+            subjects != null -> LibrarySubjectPolicy.sanitizeForRequest(subjects)
+            subject != null -> LibrarySubjectPolicy.sanitizeForRequest(listOf(subject))
+            else -> null
+        }
+        val syncedSubject = normalizedSubjects?.let { it.firstOrNull() ?: "" }
+        val request = UpdateLibraryRequestDto(
+            name = name?.trim(),
+            subject = syncedSubject,
+            subjects = normalizedSubjects,
+            description = description?.trim(),
+        )
+        return api.patch(
+            path = "/api/v1/libraries/${encodeSegment(libraryId)}",
+            body = request,
+            type = LibrarySummaryDto::class.java,
+        )
+    }
+
+    open suspend fun publishLibrary(
+        libraryId: String,
+        description: String? = null,
+        subjects: List<String>? = null,
+        subject: String? = null,
+    ): ApiResult<LibrarySummaryDto> {
+        val normalizedSubjects = when {
+            subjects != null -> LibrarySubjectPolicy.sanitizeForRequest(subjects)
+            subject != null -> LibrarySubjectPolicy.sanitizeForRequest(listOf(subject))
+            else -> null
+        }
+        val syncedSubject = normalizedSubjects?.let { it.firstOrNull() ?: "" }
+        val request = PublishLibraryRequestDto(
+            description = description?.trim(),
+            subject = syncedSubject,
+            subjects = normalizedSubjects,
+        )
+        return api.post(
+            path = "/api/v1/libraries/${encodeSegment(libraryId)}/publish",
+            body = request,
+            type = LibrarySummaryDto::class.java,
+        )
+    }
+
+    open suspend fun unpublishLibrary(
+        libraryId: String,
+    ): ApiResult<LibrarySummaryDto> =
+        api.post(
+            path = "/api/v1/libraries/${encodeSegment(libraryId)}/unpublish",
+            body = emptyMap<String, Any>(),
+            type = LibrarySummaryDto::class.java,
+        )
+
     open suspend fun forkLibrary(
         libraryId: String,
         idempotencyKey: String,
         request: ForkLibraryRequestDto = ForkLibraryRequestDto(),
-    ): ApiResult<ForkLibraryResponseDto> =
-        api.post(
+    ): ApiResult<ForkLibraryResponseDto> {
+        val normalizedRequest = when {
+            request.subjects != null -> {
+                val cleaned = LibrarySubjectPolicy.sanitizeForRequest(request.subjects)
+                request.copy(
+                    subjects = cleaned,
+                    subject = cleaned.firstOrNull() ?: "",
+                )
+            }
+
+            request.subject != null -> {
+                val cleaned = LibrarySubjectPolicy.sanitizeForRequest(listOf(request.subject))
+                request.copy(
+                    subjects = cleaned,
+                    subject = cleaned.firstOrNull() ?: "",
+                )
+            }
+
+            else -> request
+        }
+        return api.post(
             path = "/api/v1/libraries/${encodeSegment(libraryId)}/fork",
-            body = request,
+            body = normalizedRequest,
             type = ForkLibraryResponseDto::class.java,
             extraHeaders = if (idempotencyKey.isNotBlank()) {
                 mapOf("Idempotency-Key" to idempotencyKey)
@@ -72,6 +179,7 @@ open class LibraryApi(private val api: ApiClient) {
                 emptyMap()
             },
         )
+    }
 
     private fun encodeSegment(segment: String): String =
         URLEncoder.encode(segment, "UTF-8").replace("+", "%20")

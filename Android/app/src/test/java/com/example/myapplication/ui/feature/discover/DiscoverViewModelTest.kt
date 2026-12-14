@@ -134,6 +134,89 @@ class DiscoverViewModelTest {
             forkCalls += libraryId to idempotencyKey
             return forkResponder(libraryId, idempotencyKey)
         }
+
+        val createCalls = mutableListOf<Triple<String, List<String>?, String>>()
+        val updateCalls = mutableListOf<Triple<String, List<String>?, String?>>()
+        val publishCalls = mutableListOf<Triple<String, List<String>?, String?>>()
+        val unpublishCalls = mutableListOf<String>()
+
+        var createResponder: (suspend (String, List<String>?, String) -> ApiResult<LibrarySummaryDto>)? = null
+        var updateResponder: (suspend (String, String?, List<String>?, String?) -> ApiResult<LibrarySummaryDto>)? = null
+        var publishResponder: (suspend (String, String?, List<String>?) -> ApiResult<LibrarySummaryDto>)? = null
+        var unpublishResponder: (suspend (String) -> ApiResult<LibrarySummaryDto>)? = null
+
+        override suspend fun createLibrary(
+            name: String,
+            subjects: List<String>?,
+            description: String,
+            subject: String?,
+        ): ApiResult<LibrarySummaryDto> {
+            createCalls += Triple(name, subjects, description)
+            createResponder?.let { return it(name, subjects, description) }
+            val resolved = subjects.orEmpty()
+            return ApiResult.Success(
+                sampleLib(
+                    id = "lib_created_${createCalls.size}",
+                    name = name,
+                    subject = resolved.firstOrNull().orEmpty(),
+                    subjects = resolved,
+                    myRole = "owner",
+                ).copy(description = description),
+            )
+        }
+
+        override suspend fun updateLibrary(
+            libraryId: String,
+            name: String?,
+            subjects: List<String>?,
+            description: String?,
+            subject: String?,
+        ): ApiResult<LibrarySummaryDto> {
+            updateCalls += Triple(libraryId, subjects, name)
+            updateResponder?.let { return it(libraryId, name, subjects, description) }
+            val resolved = subjects.orEmpty()
+            return ApiResult.Success(
+                sampleLib(
+                    id = libraryId,
+                    name = name ?: "已更新库",
+                    subject = resolved.firstOrNull().orEmpty(),
+                    subjects = resolved,
+                    myRole = "owner",
+                ).copy(description = description.orEmpty()),
+            )
+        }
+
+        override suspend fun publishLibrary(
+            libraryId: String,
+            description: String?,
+            subjects: List<String>?,
+            subject: String?,
+        ): ApiResult<LibrarySummaryDto> {
+            publishCalls += Triple(libraryId, subjects, description)
+            publishResponder?.let { return it(libraryId, description, subjects) }
+            val resolved = subjects.orEmpty()
+            return ApiResult.Success(
+                sampleLib(
+                    id = libraryId,
+                    name = "已发布库",
+                    subject = resolved.firstOrNull().orEmpty(),
+                    subjects = resolved,
+                    myRole = "owner",
+                ).copy(visibility = "public", description = description.orEmpty()),
+            )
+        }
+
+        override suspend fun unpublishLibrary(libraryId: String): ApiResult<LibrarySummaryDto> {
+            unpublishCalls += libraryId
+            unpublishResponder?.let { return it(libraryId) }
+            return ApiResult.Success(
+                sampleLib(
+                    id = libraryId,
+                    name = "已撤回库",
+                    myRole = "owner",
+                ).copy(visibility = "private"),
+            )
+        }
     }
 
     private fun testScope(): CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
@@ -605,11 +688,178 @@ class DiscoverViewModelTest {
         assertEquals("加载下一页失败", vm.uiState.value.loadMoreError)
     }
 
+    @Test
+    fun `LibraryRepository 支持多学科创建、编辑、发布与撤回并立即同步本地列表`() = runBlocking {
+        val api = FakeLibraryApi()
+        val repo = LibraryRepository(api, InMemoryLibraryPrefs())
+        repo.refresh("alice")
+        assertEquals(1, repo.state.value.libraries.size)
+
+        val created = repo.createLibrary(
+            name = "跨学科专题库",
+            subjects = listOf("数学", "计算机"),
+            description = "算法与线性代数",
+        ) as ApiResult.Success
+        assertEquals(listOf("数学", "计算机"), created.value.resolvedSubjects())
+        assertEquals(2, repo.state.value.libraries.size)
+        assertTrue(repo.state.value.libraries.any { it.id == created.value.id })
+
+        val updated = repo.updateLibrary(
+            libraryId = created.value.id,
+            name = "跨学科进阶库",
+            subjects = listOf("算法", "线性代数", "概率论"),
+            description = "修订版",
+        ) as ApiResult.Success
+        assertEquals(listOf("算法", "线性代数", "概率论"), updated.value.resolvedSubjects())
+        assertEquals(
+            listOf("算法", "线性代数", "概率论"),
+            repo.state.value.libraries.first { it.id == created.value.id }.resolvedSubjects(),
+        )
+
+        val published = repo.publishLibrary(
+            libraryId = created.value.id,
+            description = "公开发布说明",
+            subjects = listOf("算法", "线性代数"),
+        ) as ApiResult.Success
+        assertTrue(published.value.isPublic)
+        assertTrue(repo.state.value.libraries.first { it.id == created.value.id }.isPublic)
+
+        val unpublished = repo.unpublishLibrary(created.value.id) as ApiResult.Success
+        assertFalse(unpublished.value.isPublic)
+        assertFalse(repo.state.value.libraries.first { it.id == created.value.id }.isPublic)
+    }
+
+    @Test
+    fun `慢 refresh 在 update、publish、unpublish 之后返回时不得覆盖更新后的本地库状态`() = runBlocking {
+        val api = FakeLibraryApi()
+        val staleLib = sampleLib(
+            id = "lib_default",
+            name = "旧名称",
+            subject = "数学",
+            subjects = listOf("数学"),
+            isDefault = true,
+        ).copy(visibility = "private")
+        var slowGate = CompletableDeferred<ApiResult<LibraryListResponseDto>>()
+        api.librariesResponder = { slowGate.await() }
+
+        val repo = LibraryRepository(api, InMemoryLibraryPrefs())
+
+        // 1) updateLibrary 在慢 refresh 期间完成 -> 慢 refresh 落盘后必须保留更新后的名称与多学科
+        val refreshJob1 = CoroutineScope(Dispatchers.Unconfined).launch { repo.refresh("alice") }
+        repo.updateLibrary(
+            libraryId = "lib_default",
+            name = "新名称",
+            subjects = listOf("算法", "线性代数"),
+            description = "已更新",
+        )
+        slowGate.complete(
+            ApiResult.Success(
+                LibraryListResponseDto(items = listOf(staleLib), defaultLibraryId = "lib_default"),
+            ),
+        )
+        refreshJob1.join()
+        val afterUpdate = repo.state.value.libraries.single { it.id == "lib_default" }
+        assertEquals("新名称", afterUpdate.name)
+        assertEquals(listOf("算法", "线性代数"), afterUpdate.resolvedSubjects())
+
+        // 2) publishLibrary 在慢 refresh 期间完成 -> 保留 public 可见性
+        slowGate = CompletableDeferred()
+        val refreshJob2 = CoroutineScope(Dispatchers.Unconfined).launch { repo.refresh("alice") }
+        repo.publishLibrary(
+            libraryId = "lib_default",
+            description = "公开描述",
+            subjects = listOf("算法", "概率论"),
+        )
+        slowGate.complete(
+            ApiResult.Success(
+                LibraryListResponseDto(items = listOf(staleLib), defaultLibraryId = "lib_default"),
+            ),
+        )
+        refreshJob2.join()
+        val afterPublish = repo.state.value.libraries.single { it.id == "lib_default" }
+        assertTrue("慢 refresh 不得把刚发布的公开库回滚为私密", afterPublish.isPublic)
+        assertEquals(listOf("算法", "概率论"), afterPublish.resolvedSubjects())
+
+        // 3) unpublishLibrary 在慢 refresh 期间完成 -> 保留 private 可见性
+        slowGate = CompletableDeferred()
+        val stalePublicLib = staleLib.copy(visibility = "public")
+        val refreshJob3 = CoroutineScope(Dispatchers.Unconfined).launch { repo.refresh("alice") }
+        repo.unpublishLibrary("lib_default")
+        slowGate.complete(
+            ApiResult.Success(
+                LibraryListResponseDto(items = listOf(stalePublicLib), defaultLibraryId = "lib_default"),
+            ),
+        )
+        refreshJob3.join()
+        val afterUnpublish = repo.state.value.libraries.single { it.id == "lib_default" }
+        assertFalse("慢 refresh 不得把刚撤回的私密库回滚为公开", afterUnpublish.isPublic)
+    }
+
+    @Test
+    fun `在途 createLibrary 或 updateLibrary 遇到 clear 或切号时丢弃过期写回，绝不污染新账号`() = runBlocking {
+        val api = FakeLibraryApi()
+        val aliceLib = sampleLib("lib_alice", "Alice 库", isDefault = true)
+        val bobLib = sampleLib("lib_bob", "Bob 库", isDefault = true)
+        var currentList = listOf(aliceLib)
+        api.librariesResponder = {
+            ApiResult.Success(
+                LibraryListResponseDto(
+                    items = currentList,
+                    defaultLibraryId = currentList.first().id,
+                ),
+            )
+        }
+
+        val repo = LibraryRepository(api, InMemoryLibraryPrefs())
+        repo.refresh("alice")
+
+        // 场景 A：createLibrary 在途期间执行 clear()，响应到达后不得写入 _state 或 upsertedSinceRefresh
+        val createGate = CompletableDeferred<ApiResult<LibrarySummaryDto>>()
+        api.createResponder = { _, _, _ -> createGate.await() }
+        val createJob = CoroutineScope(Dispatchers.Unconfined).launch {
+            repo.createLibrary(name = "Alice 在途新建库", subjects = listOf("数学"))
+        }
+        repo.clear()
+        createGate.complete(
+            ApiResult.Success(
+                sampleLib("lib_alice_stale_create", "Alice 在途新建库", subjects = listOf("数学")),
+            ),
+        )
+        createJob.join()
+        assertTrue("clear 后在途 create 响应必须被丢弃", repo.state.value.libraries.isEmpty())
+
+        // 切号登录 bob 并刷新：确认刚才被丢弃的库未滞留在 upsertedSinceRefresh 中被复活
+        currentList = listOf(bobLib)
+        repo.refresh("bob")
+        assertEquals(listOf("lib_bob"), repo.state.value.libraries.map { it.id })
+
+        // 场景 B：bob 登录态下发起 updateLibrary，期间直接切号 refresh("alice")，bob 的在途响应不得污染 alice
+        val updateGate = CompletableDeferred<ApiResult<LibrarySummaryDto>>()
+        api.updateResponder = { _, _, _, _ -> updateGate.await() }
+        val updateJob = CoroutineScope(Dispatchers.Unconfined).launch {
+            repo.updateLibrary(libraryId = "lib_bob", name = "Bob 在途编辑", subjects = listOf("物理"))
+        }
+        currentList = listOf(aliceLib)
+        repo.refresh("alice")
+        updateGate.complete(
+            ApiResult.Success(
+                sampleLib("lib_bob", "Bob 在途编辑", subjects = listOf("物理")),
+            ),
+        )
+        updateJob.join()
+        assertEquals("切号后旧账号在途 update 不得写入新账号列表", listOf("lib_alice"), repo.state.value.libraries.map { it.id })
+
+        // 再次刷新 alice，确保 upsertedSinceRefresh 也未被污染
+        repo.refresh("alice")
+        assertEquals(listOf("lib_alice"), repo.state.value.libraries.map { it.id })
+    }
+
     companion object {
         private fun sampleLib(
             id: String,
             name: String,
             subject: String = "数学",
+            subjects: List<String>? = null,
             isDefault: Boolean = false,
             myRole: String = "owner",
             forkedFrom: String? = null,
@@ -617,6 +867,7 @@ class DiscoverViewModelTest {
             id = id,
             name = name,
             subject = subject,
+            subjects = subjects,
             description = "$name 简介",
             visibility = if (myRole == "public_viewer") "public" else "private",
             isDefault = isDefault,

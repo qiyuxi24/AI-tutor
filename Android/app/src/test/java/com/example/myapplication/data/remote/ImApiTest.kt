@@ -9,6 +9,8 @@ import com.example.myapplication.data.remote.dto.ImConversationListResponseDto
 import com.example.myapplication.data.remote.dto.ImErrorHelper
 import com.example.myapplication.data.remote.dto.ImFriendListResponseDto
 import com.example.myapplication.data.remote.dto.ImFriendRequestListResponseDto
+import com.example.myapplication.data.remote.dto.ImLibraryCardPayload
+import com.example.myapplication.data.remote.dto.ImMessageDto
 import com.example.myapplication.data.remote.dto.ImMessageListResponseDto
 import com.example.myapplication.data.remote.dto.ImRealtimeEventDto
 import com.example.myapplication.data.remote.dto.ImSettingsDto
@@ -617,5 +619,96 @@ class ImApiTest {
         withTimeout(3_000L) { reconnectedSignal.await() }
         assertTrue(retryAttempt.get() >= 2)
         scope.cancel()
+    }
+
+    @Test
+    fun `ImLibraryCardPayload 支持多学科列表解析、去重修剪与旧版 subject 回落`() {
+        val multiCardMsg = gson.fromJson(
+            """
+            {
+              "id": "msg_lib_multi",
+              "conversation_id": "conv_1",
+              "seq": 21,
+              "sender_id": 7,
+              "msg_type": "library_card",
+              "payload": {
+                "library_id": "lib_m1",
+                "name": "考研冲刺",
+                "subject": "数学",
+                "subjects": [" 数学 ", "英语", "数学", "  ", "专业课"],
+                "description": "多学科复习",
+                "visibility": "public",
+                "owner_username": "alice",
+                "node_count": 10,
+                "doc_count": 3,
+                "question_count": 12,
+                "fork_count": 4
+              }
+            }
+            """.trimIndent(),
+            ImMessageDto::class.java,
+        )
+        val multiPayload = multiCardMsg.libraryCardPayload()
+        assertNotNull(multiPayload)
+        assertEquals(listOf("数学", "英语", "专业课"), multiPayload?.resolvedSubjects())
+
+        // subjects 含数字/布尔/null 等非字符串元素时应严格忽略
+        val mixedTypesMsg = gson.fromJson(
+            """
+            {
+              "id": "msg_lib_mixed",
+              "conversation_id": "conv_1",
+              "seq": 23,
+              "sender_id": 7,
+              "msg_type": "library_card",
+              "payload": {
+                "library_id": "lib_m_mix",
+                "name": "混合类型测试",
+                "subjects": [123, true, null, "数学", {"nested": 1}, "物理"],
+                "visibility": "public"
+              }
+            }
+            """.trimIndent(),
+            ImMessageDto::class.java,
+        )
+        assertEquals(listOf("数学", "物理"), mixedTypesMsg.libraryCardPayload()?.resolvedSubjects())
+
+        // subjects 为空列表时回落 legacy subject
+        val legacyFallbackMsg = gson.fromJson(
+            """
+            {
+              "id": "msg_lib_legacy",
+              "conversation_id": "conv_1",
+              "seq": 22,
+              "sender_id": 7,
+              "msg_type": "library_card",
+              "payload": {
+                "library_id": "lib_m2",
+                "name": "旧版库卡片",
+                "subject": "  物理  ",
+                "subjects": [],
+                "visibility": "private"
+              }
+            }
+            """.trimIndent(),
+            ImMessageDto::class.java,
+        )
+        assertEquals(listOf("物理"), legacyFallbackMsg.libraryCardPayload()?.resolvedSubjects())
+
+        // 直接构造且两者为空白时返回空列表
+        val emptyPayload = ImLibraryCardPayload(
+            libraryId = "lib_m3",
+            name = "空学科库",
+            subject = "   ",
+            description = "",
+            visibility = "private",
+            ownerUsername = "",
+            nodeCount = 0,
+            docCount = 0,
+            questionCount = 0,
+            forkCount = 0,
+            subjects = listOf(" ", ""),
+        )
+        assertTrue(emptyPayload.resolvedSubjects().isEmpty())
     }
 }

@@ -5,13 +5,18 @@ import com.example.myapplication.data.auth.Session
 import com.example.myapplication.data.chat.ChatMessage
 import com.example.myapplication.data.chat.ChatRepository
 import com.example.myapplication.data.remote.dto.ChatRequest
+import com.example.myapplication.data.remote.dto.ForkLibraryRequestDto
 import com.example.myapplication.data.remote.dto.ForkLibraryResponseDto
 import com.example.myapplication.data.remote.dto.LibraryListResponseDto
+import com.example.myapplication.data.remote.dto.LibrarySubjectPolicy
+import com.example.myapplication.data.remote.dto.LibrarySummaryDto
 import com.example.myapplication.data.remote.dto.PlazaDetailResponseDto
 import com.example.myapplication.data.remote.dto.PlazaListResponseDto
 import com.example.myapplication.data.remote.dto.PlazaSubjectsResponseDto
 import com.example.myapplication.data.remote.dto.StatusResponse
+import com.example.myapplication.data.remote.dto.SubjectAddResult
 import com.google.gson.Gson
+import com.google.gson.JsonParser
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.runBlocking
 import okhttp3.MediaType.Companion.toMediaType
@@ -487,5 +492,265 @@ class LibraryApiTest {
         assertEquals("lib_fallback_1", headerLibId)
         val parsedFallback = gson.fromJson(bodyText, ChatRequest::class.java)
         assertEquals("lib_fallback_1", parsedFallback.libraryId)
+    }
+
+    @Test
+    fun `LibrarySummaryDto 解析多学科、去重修剪、空列表回落旧 subject 及 node_subjects`() {
+        val multiJson = """
+            {
+              "id": "lib_multi_1",
+              "name": "计算机与数学综合库",
+              "subject": "数学",
+              "subjects": ["  高等数学 ", "线性代数", "高等数学", "", "   ", "数据结构"],
+              "node_subjects": ["高等数学", "  概率论  ", "概率论", ""]
+            }
+        """.trimIndent()
+        val multi = gson.fromJson(multiJson, LibrarySummaryDto::class.java)
+        assertEquals(listOf("高等数学", "线性代数", "数据结构"), multi.resolvedSubjects())
+        assertEquals("高等数学", multi.subjectOrEmpty())
+        assertEquals(listOf("高等数学", "概率论"), multi.resolvedNodeSubjects())
+
+        // subjects 为空数组时回落旧版 subject
+        val emptyListFallback = gson.fromJson(
+            """{"id":"lib_legacy_1","name":"旧库","subject":"  物理  ","subjects":[]}""",
+            LibrarySummaryDto::class.java,
+        )
+        assertEquals(listOf("物理"), emptyListFallback.resolvedSubjects())
+        assertEquals("物理", emptyListFallback.subjectOrEmpty())
+        assertTrue(emptyListFallback.resolvedNodeSubjects().isEmpty())
+
+        // subjects 仅含空白字符串时仍回落旧版 subject
+        val blankListFallback = LibrarySummaryDto(
+            id = "lib_legacy_2",
+            name = "空白数组库",
+            subject = "化学",
+            subjects = listOf(" ", ""),
+        )
+        assertEquals(listOf("化学"), blankListFallback.resolvedSubjects())
+
+        // subjects 缺失且 subject 为空白时返回空列表
+        val allBlank = gson.fromJson(
+            """{"id":"lib_empty","name":"未分类库","subject":"   "}""",
+            LibrarySummaryDto::class.java,
+        )
+        assertTrue(allBlank.resolvedSubjects().isEmpty())
+        assertEquals("", allBlank.subjectOrEmpty())
+    }
+
+    @Test
+    fun `LibrarySubjectPolicy 严格校验最多 5 个标签、单标签最多 24 字、去重及一键导入`() {
+        val added = LibrarySubjectPolicy.tryAddTag(listOf("数学"), "  计算机  ")
+        assertEquals(SubjectAddResult.Added(listOf("数学", "计算机")), added)
+
+        assertEquals(SubjectAddResult.Blank, LibrarySubjectPolicy.tryAddTag(listOf("数学"), "   "))
+        assertEquals(SubjectAddResult.Duplicate, LibrarySubjectPolicy.tryAddTag(listOf("数学"), " 数学 "))
+        assertEquals(
+            SubjectAddResult.TooLong,
+            LibrarySubjectPolicy.tryAddTag(emptyList(), "超长学科标签".repeat(5)),
+        )
+        assertEquals(
+            SubjectAddResult.LimitReached,
+            LibrarySubjectPolicy.tryAddTag(listOf("一", "二", "三", "四", "五"), "六"),
+        )
+
+        val imported = LibrarySubjectPolicy.importNodeSubjects(
+            current = listOf("数学", "物理"),
+            nodeSubjects = listOf("物理", "化学", "生物", "地理", "历史", "政治"),
+        )
+        assertEquals(listOf("数学", "物理", "化学", "生物", "地理"), imported)
+    }
+
+    @Test
+    fun `LibraryApi 在 create、update、publish、fork 中正确序列化 subjects 并同步 subject`() = runBlocking {
+        val captured = mutableListOf<Triple<String, String, String>>()
+        val okClient = OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                val req = chain.request()
+                val buf = Buffer()
+                req.body?.writeTo(buf)
+                captured += Triple(req.method, req.url.encodedPath, buf.readUtf8())
+                val respJson = if (req.url.encodedPath.endsWith("/fork")) {
+                    """{"library":{"id":"lib_f1","name":"副本","subject":"物理","subjects":["物理","化学"],"my_role":"owner"},"stats":{"nodes_copied":1}}"""
+                } else {
+                    """{"id":"lib_1","name":"综合库","subject":"数学","subjects":["数学","算法"],"visibility":"public","my_role":"owner"}"""
+                }
+                Response.Builder()
+                    .request(req)
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .body(respJson.toResponseBody("application/json".toMediaType()))
+                    .build()
+            }
+            .build()
+
+        val api = LibraryApi(
+            ApiClient(
+                baseUrl = "http://127.0.0.1:8000",
+                sessionStore = InMemorySessionStore(Session("tok", "alice")),
+                client = okClient,
+            ),
+        )
+
+        val created = api.createLibrary(
+            name = " 综合库 ",
+            subjects = listOf(" 数学 ", "算法", "数学", "  "),
+            description = " 跨学科笔记 ",
+        ) as ApiResult.Success
+        assertEquals(listOf("数学", "算法"), created.value.resolvedSubjects())
+
+        api.updateLibrary(
+            libraryId = "lib_1",
+            name = "更新名称",
+            subjects = listOf("计算机", "操作系统"),
+            description = "新简介",
+        )
+        api.updateLibrary(
+            libraryId = "lib_1",
+            subjects = emptyList(),
+        )
+        api.publishLibrary(
+            libraryId = "lib_1",
+            description = "公开说明",
+            subjects = listOf("线性代数", "概率论"),
+        )
+        api.unpublishLibrary("lib_1")
+        api.forkLibrary(
+            libraryId = "lib_pub_1",
+            idempotencyKey = "idem-multi-1",
+            request = ForkLibraryRequestDto(
+                name = "我的副本",
+                subjects = listOf("物理", "化学"),
+            ),
+        )
+
+        assertEquals(6, captured.size)
+
+        // 1. POST /api/v1/libraries
+        assertEquals("POST", captured[0].first)
+        assertEquals("/api/v1/libraries", captured[0].second)
+        val createJson = JsonParser.parseString(captured[0].third).asJsonObject
+        assertEquals("综合库", createJson.get("name").asString)
+        assertEquals("数学", createJson.get("subject").asString)
+        assertEquals(listOf("数学", "算法"), createJson.getAsJsonArray("subjects").map { it.asString })
+        assertEquals("跨学科笔记", createJson.get("description").asString)
+
+        // 2. PATCH /api/v1/libraries/lib_1 (多学科)
+        assertEquals("PATCH", captured[1].first)
+        assertEquals("/api/v1/libraries/lib_1", captured[1].second)
+        val updateJson = JsonParser.parseString(captured[1].third).asJsonObject
+        assertEquals("计算机", updateJson.get("subject").asString)
+        assertEquals(listOf("计算机", "操作系统"), updateJson.getAsJsonArray("subjects").map { it.asString })
+
+        // 3. PATCH /api/v1/libraries/lib_1 (清空多学科 -> subject="" 且 subjects=[])
+        val clearJson = JsonParser.parseString(captured[2].third).asJsonObject
+        assertEquals("", clearJson.get("subject").asString)
+        assertEquals(0, clearJson.getAsJsonArray("subjects").size())
+
+        // 4. POST /api/v1/libraries/lib_1/publish
+        assertEquals("POST", captured[3].first)
+        assertEquals("/api/v1/libraries/lib_1/publish", captured[3].second)
+        val publishJson = JsonParser.parseString(captured[3].third).asJsonObject
+        assertEquals("线性代数", publishJson.get("subject").asString)
+        assertEquals(listOf("线性代数", "概率论"), publishJson.getAsJsonArray("subjects").map { it.asString })
+        assertEquals("公开说明", publishJson.get("description").asString)
+
+        // 5. POST /api/v1/libraries/lib_1/unpublish
+        assertEquals("POST", captured[4].first)
+        assertEquals("/api/v1/libraries/lib_1/unpublish", captured[4].second)
+
+        // 6. POST /api/v1/libraries/lib_pub_1/fork (带 subjects 时同步 subject)
+        assertEquals("POST", captured[5].first)
+        assertEquals("/api/v1/libraries/lib_pub_1/fork", captured[5].second)
+        val forkJson = JsonParser.parseString(captured[5].third).asJsonObject
+        assertEquals("物理", forkJson.get("subject").asString)
+        assertEquals(listOf("物理", "化学"), forkJson.getAsJsonArray("subjects").map { it.asString })
+    }
+
+    @Test
+    fun `updateLibrary 仅改名时省略 subject 与 subjects；publishLibrary 传空列表显式清空`() = runBlocking {
+        val captured = mutableListOf<Triple<String, String, String>>()
+        val okClient = OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                val req = chain.request()
+                val buf = Buffer()
+                req.body?.writeTo(buf)
+                captured += Triple(req.method, req.url.encodedPath, buf.readUtf8())
+                Response.Builder()
+                    .request(req)
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .body("""{"id":"lib_1","name":"新名称","visibility":"public","my_role":"owner"}""".toResponseBody("application/json".toMediaType()))
+                    .build()
+            }
+            .build()
+
+        val api = LibraryApi(
+            ApiClient(
+                baseUrl = "http://127.0.0.1:8000",
+                sessionStore = InMemorySessionStore(Session("tok", "alice")),
+                client = okClient,
+            ),
+        )
+
+        api.updateLibrary(libraryId = "lib_1", name = "新名称")
+        api.publishLibrary(libraryId = "lib_1", subjects = emptyList())
+
+        assertEquals(2, captured.size)
+
+        val renameJson = JsonParser.parseString(captured[0].third).asJsonObject
+        assertEquals("新名称", renameJson.get("name").asString)
+        assertTrue("仅改名不应序列化 subject 字段", !renameJson.has("subject"))
+        assertTrue("仅改名不应序列化 subjects 字段", !renameJson.has("subjects"))
+
+        val clearPublishJson = JsonParser.parseString(captured[1].third).asJsonObject
+        assertEquals("", clearPublishJson.get("subject").asString)
+        assertEquals(0, clearPublishJson.getAsJsonArray("subjects").size())
+    }
+
+    @Test
+    fun `Gson subjects 数组含 null 安全过滤，且超 24 字与代理对 node_subjects 规范化不产生幽灵芯片`() {
+        val nullInArray = gson.fromJson(
+            """{"id":"lib_null","name":"含空项","subjects":[null," 数学 ",null,"物理"]}""",
+            LibrarySummaryDto::class.java,
+        )
+        assertEquals(listOf("数学", "物理"), nullInArray.resolvedSubjects())
+
+        // 23 个 BMP 字符 + 1 个 2-code-unit 代理对表情（总长 25），截断 24 时不得拆坏高代理项
+        val boundarySurrogate = "a".repeat(23) + "\uD83D\uDE80"
+        val overLong1 = "人工智能与机器学习高级专题研究课程笔记一二三四五六七八九"
+        val overLongDup = overLong1.take(24)
+        val sixDistinct = listOf(
+            boundarySurrogate,
+            overLong1,
+            overLongDup,
+            "数学",
+            "物理",
+            "化学",
+            "生物",
+            "计算机",
+        )
+        val normalized = LibrarySubjectPolicy.normalizeNodeSubjects(sixDistinct)
+        // 不截断数量上限（7 个去重项全部保留），且高代理项边界安全截断为 23 个 'a'
+        assertEquals(7, normalized.size)
+        assertEquals("a".repeat(23), normalized[0])
+        assertTrue("绝不留下悬空 UTF-16 高代理项", !Character.isHighSurrogate(normalized[0].last()))
+        assertEquals(overLongDup, normalized[1])
+
+        // LibrarySummaryDto.resolvedNodeSubjects() 走同一规范化逻辑
+        val dtoWithLongNodeSubjects = LibrarySummaryDto(
+            id = "lib_ns",
+            name = "长学科库",
+            nodeSubjects = listOf(boundarySurrogate, overLong1, overLongDup),
+        )
+        assertEquals(listOf("a".repeat(23), overLongDup), dtoWithLongNodeSubjects.resolvedNodeSubjects())
+
+        // importNodeSubjects 同步规整 current 中的超长项并自动去重，上限 5 个
+        val imported = LibrarySubjectPolicy.importNodeSubjects(
+            current = listOf(overLong1, "数学"),
+            nodeSubjects = listOf(overLongDup, boundarySurrogate, "物理", "化学", "生物"),
+        )
+        assertEquals(listOf(overLongDup, "数学", "a".repeat(23), "物理", "化学"), imported)
     }
 }

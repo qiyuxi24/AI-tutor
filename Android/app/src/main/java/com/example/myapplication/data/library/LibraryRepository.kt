@@ -46,8 +46,11 @@ class LibraryRepository(
 
     private var refreshSeq: Long = 0L
 
-    /** 记录在刷新期间通过 Fork 写入的新库 `(recordedSeq, library)`，防止旧 refresh 返回时把新库覆盖掉。 */
-    private val forkedSinceRefresh = mutableMapOf<String, Pair<Long, LibrarySummaryDto>>()
+    /** 会话代际号：登出 [clear] 或跨账号切号时递增，用于在途写请求返回后安全丢弃过期写回。 */
+    private var sessionEpoch: Long = 0L
+
+    /** 记录在刷新期间通过新建/编辑/发布/Fork 写入的最新库 `(recordedSeq, library)`，防止旧 refresh 返回时把新数据覆盖掉。 */
+    private val upsertedSinceRefresh = mutableMapOf<String, Pair<Long, LibrarySummaryDto>>()
 
     /** 供 ApiClient / ChatApi 同步读取当前激活知识库 ID。 */
     val currentLibraryId: String?
@@ -66,70 +69,77 @@ class LibraryRepository(
             return ApiResult.Success(_state.value)
         }
 
-        val (seq, userChanged) = synchronized(lock) {
+        val initialSaved = prefs.getActiveLibraryId(cleanUser)
+        val (seq, startEpoch) = synchronized(lock) {
+            if (currentUserName.isNotEmpty() && currentUserName != cleanUser) {
+                sessionEpoch++
+            }
             val changed = currentUserName != cleanUser
             currentUserName = cleanUser
             if (changed) {
-                forkedSinceRefresh.clear()
+                upsertedSinceRefresh.clear()
+                _state.value = LibrarySessionState(
+                    libraries = emptyList(),
+                    activeLibraryId = initialSaved,
+                    isLoading = true,
+                    error = null,
+                )
+            } else {
+                _state.update { it.copy(isLoading = true, error = null) }
             }
-            ++refreshSeq to changed
-        }
-
-        if (userChanged) {
-            val saved = prefs.getActiveLibraryId(cleanUser)
-            _state.value = LibrarySessionState(
-                libraries = emptyList(),
-                activeLibraryId = saved,
-                isLoading = true,
-                error = null,
-            )
-        } else {
-            _state.update { it.copy(isLoading = true, error = null) }
+            ++refreshSeq to sessionEpoch
         }
 
         return when (val res = api.listLibraries(page = 1, pageSize = 50)) {
             is ApiResult.Success -> {
-                val mergedItems = synchronized(lock) {
-                    // 请求在途若已登出、切号或触发了更新一次的 refresh，丢弃过期响应
-                    if (seq != refreshSeq || currentUserName != cleanUser) {
-                        return ApiResult.Success(_state.value)
-                    }
-                    val fetched = res.value.itemsOrEmpty()
-                    val fetchedIds = fetched.mapTo(HashSet()) { it.id }
-                    val preservedForks = forkedSinceRefresh.values
-                        .filter { (recSeq, lib) -> recSeq >= seq && lib.id !in fetchedIds }
-                        .map { it.second }
-                    forkedSinceRefresh.entries.removeAll { it.value.first <= seq }
-                    fetched + preservedForks
-                }
-
-                val currentActive = _state.value.activeLibraryId
                 val savedActive = prefs.getActiveLibraryId(cleanUser)
-                val defaultId = res.value.defaultLibraryId
+                val committed: Pair<LibrarySessionState, String?>? = synchronized(lock) {
+                    // 请求在途若已登出、切号或触发了更新一次的 refresh，丢弃过期响应
+                    if (seq != refreshSeq || currentUserName != cleanUser || sessionEpoch != startEpoch) {
+                        null
+                    } else {
+                        val fetched = res.value.itemsOrEmpty()
+                        val newerMap = upsertedSinceRefresh
+                            .filterValues { (recSeq, _) -> recSeq >= seq }
+                            .mapValues { it.value.second }
+                        val fetchedMerged = fetched.map { item -> newerMap[item.id] ?: item }
+                        val fetchedIds = fetchedMerged.mapTo(HashSet()) { it.id }
+                        val preservedNew = newerMap.values.filter { it.id !in fetchedIds }
+                        upsertedSinceRefresh.entries.removeAll { it.value.first <= seq }
+                        val mergedItems = fetchedMerged + preservedNew
 
-                val chosen = when {
-                    !currentActive.isNullOrBlank() && mergedItems.any { it.id == currentActive } -> currentActive
-                    !savedActive.isNullOrBlank() && mergedItems.any { it.id == savedActive } -> savedActive
-                    !defaultId.isNullOrBlank() && mergedItems.any { it.id == defaultId } -> defaultId
-                    else -> mergedItems.firstOrNull()?.id
+                        val currentActive = _state.value.activeLibraryId
+                        val defaultId = res.value.defaultLibraryId
+                        val chosen = when {
+                            !currentActive.isNullOrBlank() && mergedItems.any { it.id == currentActive } -> currentActive
+                            !savedActive.isNullOrBlank() && mergedItems.any { it.id == savedActive } -> savedActive
+                            !defaultId.isNullOrBlank() && mergedItems.any { it.id == defaultId } -> defaultId
+                            else -> mergedItems.firstOrNull()?.id
+                        }
+
+                        val next = LibrarySessionState(
+                            libraries = mergedItems,
+                            activeLibraryId = chosen,
+                            isLoading = false,
+                            error = null,
+                        )
+                        _state.value = next
+                        next to chosen
+                    }
                 }
 
-                prefs.setActiveLibraryId(cleanUser, chosen)
-
-                val next = LibrarySessionState(
-                    libraries = mergedItems,
-                    activeLibraryId = chosen,
-                    isLoading = false,
-                    error = null,
-                )
-                _state.value = next
-                ApiResult.Success(next)
+                if (committed == null) {
+                    return ApiResult.Success(_state.value)
+                }
+                prefs.setActiveLibraryId(cleanUser, committed.second)
+                ApiResult.Success(committed.first)
             }
 
             is ApiResult.Failure -> {
-                val isCurrent = synchronized(lock) { seq == refreshSeq && currentUserName == cleanUser }
-                if (isCurrent) {
-                    _state.update { it.copy(isLoading = false, error = res.error.message) }
+                synchronized(lock) {
+                    if (seq == refreshSeq && currentUserName == cleanUser && sessionEpoch == startEpoch) {
+                        _state.update { it.copy(isLoading = false, error = res.error.message) }
+                    }
                 }
                 res
             }
@@ -144,14 +154,16 @@ class LibraryRepository(
      */
     fun selectLibrary(libraryId: String, allowUncached: Boolean = false) {
         if (libraryId.isBlank()) return
-        val current = _state.value
-        if (!allowUncached && current.libraries.isNotEmpty() && current.libraries.none { it.id == libraryId }) {
-            return
+        val userToPersist = synchronized(lock) {
+            val current = _state.value
+            if (!allowUncached && current.libraries.isNotEmpty() && current.libraries.none { it.id == libraryId }) {
+                return
+            }
+            _state.update { it.copy(activeLibraryId = libraryId, error = null) }
+            currentUserName.takeIf { it.isNotBlank() }
         }
-        _state.update { it.copy(activeLibraryId = libraryId, error = null) }
-        val user = currentUserName
-        if (user.isNotBlank()) {
-            prefs.setActiveLibraryId(user, libraryId)
+        if (userToPersist != null) {
+            prefs.setActiveLibraryId(userToPersist, libraryId)
         }
     }
 
@@ -179,33 +191,118 @@ class LibraryRepository(
     }
 
     /**
+     * 创建新的私密知识库（支持多学科标签），成功后立即并入本地列表。
+     */
+    suspend fun createLibrary(
+        name: String,
+        subjects: List<String> = emptyList(),
+        description: String = "",
+    ): ApiResult<LibrarySummaryDto> {
+        val startEpoch = synchronized(lock) { sessionEpoch }
+        val res = api.createLibrary(
+            name = name,
+            subjects = subjects,
+            description = description,
+        )
+        if (res is ApiResult.Success) {
+            upsertLocalLibrary(res.value, expectedEpoch = startEpoch)
+        }
+        return res
+    }
+
+    /**
+     * 更新自有知识库元信息（名称 / 多学科标签 / 简介），成功后原地刷新本地缓存。
+     */
+    suspend fun updateLibrary(
+        libraryId: String,
+        name: String? = null,
+        subjects: List<String>? = null,
+        description: String? = null,
+    ): ApiResult<LibrarySummaryDto> {
+        val startEpoch = synchronized(lock) { sessionEpoch }
+        val res = api.updateLibrary(
+            libraryId = libraryId,
+            name = name,
+            subjects = subjects,
+            description = description,
+        )
+        if (res is ApiResult.Success) {
+            upsertLocalLibrary(res.value, expectedEpoch = startEpoch)
+        }
+        return res
+    }
+
+    /**
+     * 将自有知识库发布到公开广场（可同步更新简介与多学科标签），成功后原地刷新本地缓存。
+     */
+    suspend fun publishLibrary(
+        libraryId: String,
+        description: String? = null,
+        subjects: List<String>? = null,
+    ): ApiResult<LibrarySummaryDto> {
+        val startEpoch = synchronized(lock) { sessionEpoch }
+        val res = api.publishLibrary(
+            libraryId = libraryId,
+            description = description,
+            subjects = subjects,
+        )
+        if (res is ApiResult.Success) {
+            upsertLocalLibrary(res.value, expectedEpoch = startEpoch)
+        }
+        return res
+    }
+
+    /**
+     * 将自有知识库从广场撤回为私密，成功后原地刷新本地缓存。
+     */
+    suspend fun unpublishLibrary(libraryId: String): ApiResult<LibrarySummaryDto> {
+        val startEpoch = synchronized(lock) { sessionEpoch }
+        val res = api.unpublishLibrary(libraryId)
+        if (res is ApiResult.Success) {
+            upsertLocalLibrary(res.value, expectedEpoch = startEpoch)
+        }
+        return res
+    }
+
+    /**
      * Fork 成功后把新库并入本地列表（若同 ID 已存在则原地更新）。
      *
      * 不主动切换 `activeLibraryId`：把"是否切入并去对话"的决定权留给用户点击确认。
      */
     fun onLibraryForked(library: LibrarySummaryDto) {
+        upsertLocalLibrary(library, expectedEpoch = null)
+    }
+
+    private fun upsertLocalLibrary(
+        library: LibrarySummaryDto,
+        expectedEpoch: Long?,
+    ) {
         if (library.id.isBlank()) return
         synchronized(lock) {
-            forkedSinceRefresh[library.id] = refreshSeq to library
-        }
-        _state.update { state ->
-            val exists = state.libraries.any { it.id == library.id }
-            val nextLibs = if (exists) {
-                state.libraries.map { if (it.id == library.id) library else it }
-            } else {
-                state.libraries + library
+            if (expectedEpoch != null && sessionEpoch != expectedEpoch) {
+                return
             }
-            state.copy(libraries = nextLibs)
+            upsertedSinceRefresh[library.id] = refreshSeq to library
+            _state.update { state ->
+                val exists = state.libraries.any { it.id == library.id }
+                val nextLibs = if (exists) {
+                    state.libraries.map { if (it.id == library.id) library else it }
+                } else {
+                    state.libraries + library
+                }
+                state.copy(libraries = nextLibs)
+            }
         }
     }
 
     /** 登出或 401 失效时彻底清空内存态（不破坏用户本地偏好映射，防切号串库）。 */
     fun clear() {
         synchronized(lock) {
+            sessionEpoch++
             refreshSeq++
             currentUserName = ""
-            forkedSinceRefresh.clear()
+            upsertedSinceRefresh.clear()
+            _state.value = LibrarySessionState()
         }
-        _state.value = LibrarySessionState()
     }
 }

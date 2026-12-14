@@ -15,10 +15,110 @@ import com.google.gson.annotations.SerializedName
  * 防止 Gson 通过 `Unsafe` 实例化缺少字段的 JSON 时绕过 Kotlin 非空默认值导致 `NullPointerException`。
  */
 
+/**
+ * 多学科标签规范化与校验单一事实源（对齐后端上限：最多 5 个学科标签，单个不超过 24 字）。
+ */
+sealed interface SubjectAddResult {
+    data class Added(val tags: List<String>) : SubjectAddResult
+    data object Blank : SubjectAddResult
+    data object TooLong : SubjectAddResult
+    data object Duplicate : SubjectAddResult
+    data object LimitReached : SubjectAddResult
+}
+
+object LibrarySubjectPolicy {
+    const val MAX_SUBJECTS = 5
+    const val MAX_TAG_LENGTH = 24
+
+    /** 修剪空白并保序去重；显式用可空局部变量承接元素以防御 Gson 注入数组内 null。 */
+    fun cleanTags(raw: List<String>?): List<String> {
+        if (raw.isNullOrEmpty()) return emptyList()
+        val seen = LinkedHashSet<String>()
+        for (item in raw) {
+            val nullableItem: String? = item
+            val trimmed = nullableItem?.trim().orEmpty()
+            if (trimmed.isNotEmpty()) {
+                seen.add(trimmed)
+            }
+        }
+        return seen.toList()
+    }
+
+    /** 优先返回清洗后的 `subjects`；若为空再回落旧版单值 `subject`。 */
+    fun resolveSubjects(subjects: List<String>?, legacySubject: String?): List<String> {
+        val fromList = cleanTags(subjects)
+        if (fromList.isNotEmpty()) return fromList
+        val fallback = legacySubject?.trim().orEmpty()
+        return if (fallback.isNotEmpty()) listOf(fallback) else emptyList()
+    }
+
+    /** 安全截断至 [MAX_TAG_LENGTH] 个 UTF-16 码元，不拆断末尾高代理项。 */
+    private fun truncateSafely(text: String): String {
+        val trimmed = text.trim()
+        if (trimmed.length <= MAX_TAG_LENGTH) return trimmed
+        var end = MAX_TAG_LENGTH
+        if (end > 0 && Character.isHighSurrogate(trimmed[end - 1])) {
+            end--
+        }
+        return trimmed.substring(0, end).trim()
+    }
+
+    /** 规范化图谱节点学科候选：修剪、安全截断至 24 字（不拆代理对）、非空保序去重，不截断数量上限。 */
+    fun normalizeNodeSubjects(raw: List<String>?): List<String> {
+        if (raw.isNullOrEmpty()) return emptyList()
+        val seen = LinkedHashSet<String>()
+        for (item in raw) {
+            val nullableItem: String? = item
+            val normalized = truncateSafely(nullableItem.orEmpty())
+            if (normalized.isNotEmpty()) {
+                seen.add(normalized)
+            }
+        }
+        return seen.toList()
+    }
+
+    /** 请求体发往后端前的安全规整：修剪、安全截断至 24 字、保序去重、最多保留 5 个。 */
+    fun sanitizeForRequest(raw: List<String>): List<String> {
+        val seen = LinkedHashSet<String>()
+        for (item in raw) {
+            val nullableItem: String? = item
+            val normalized = truncateSafely(nullableItem.orEmpty())
+            if (normalized.isNotEmpty()) {
+                seen.add(normalized)
+                if (seen.size >= MAX_SUBJECTS) break
+            }
+        }
+        return seen.toList()
+    }
+
+    /** 校验并尝试追加一个学科标签。 */
+    fun tryAddTag(current: List<String>, rawInput: String): SubjectAddResult {
+        val cleanedCurrent = cleanTags(current)
+        val trimmed = rawInput.trim()
+        if (trimmed.isEmpty()) return SubjectAddResult.Blank
+        if (trimmed.length > MAX_TAG_LENGTH) return SubjectAddResult.TooLong
+        if (trimmed in cleanedCurrent) return SubjectAddResult.Duplicate
+        if (cleanedCurrent.size >= MAX_SUBJECTS) return SubjectAddResult.LimitReached
+        return SubjectAddResult.Added(cleanedCurrent + trimmed)
+    }
+
+    /** 一键将库内图谱节点学科合并到当前标签列表（统一规整 current 与候选学科，上限 5 个）。 */
+    fun importNodeSubjects(current: List<String>, nodeSubjects: List<String>): List<String> {
+        val merged = LinkedHashSet(sanitizeForRequest(current))
+        for (candidate in normalizeNodeSubjects(nodeSubjects)) {
+            if (merged.size >= MAX_SUBJECTS) break
+            merged.add(candidate)
+        }
+        return merged.toList()
+    }
+}
+
 data class LibrarySummaryDto(
     @SerializedName("id") val id: String = "",
     @SerializedName("name") val name: String = "",
     @SerializedName("subject") val subject: String? = null,
+    @SerializedName("subjects") val subjects: List<String>? = null,
+    @SerializedName("node_subjects") val nodeSubjects: List<String>? = null,
     @SerializedName("description") val description: String? = null,
     @SerializedName("visibility") val visibility: String? = null,
     @SerializedName("is_default") val isDefault: Boolean = false,
@@ -36,7 +136,9 @@ data class LibrarySummaryDto(
     @SerializedName("published_at") val publishedAt: String? = null,
     @SerializedName("already_forked_library_id") val alreadyForkedLibraryId: String? = null,
 ) {
-    fun subjectOrEmpty(): String = subject.orEmpty()
+    fun resolvedSubjects(): List<String> = LibrarySubjectPolicy.resolveSubjects(subjects, subject)
+    fun resolvedNodeSubjects(): List<String> = LibrarySubjectPolicy.normalizeNodeSubjects(nodeSubjects)
+    fun subjectOrEmpty(): String = resolvedSubjects().firstOrNull().orEmpty()
     fun descriptionOrEmpty(): String = description.orEmpty()
     fun ownerUsernameOrEmpty(): String = ownerUsername.orEmpty()
     fun forkedFromNameOrEmpty(): String = forkedFromName.orEmpty()
@@ -186,9 +288,31 @@ data class PlazaDetailResponseDto(
             ?: library?.alreadyForkedLibraryId?.takeIf { it.isNotBlank() }
 }
 
+data class CreateLibraryRequestDto(
+    @SerializedName("name") val name: String,
+    @SerializedName("subject") val subject: String = "",
+    @SerializedName("subjects") val subjects: List<String>? = null,
+    @SerializedName("description") val description: String = "",
+)
+
+data class UpdateLibraryRequestDto(
+    @SerializedName("name") val name: String? = null,
+    @SerializedName("subject") val subject: String? = null,
+    @SerializedName("subjects") val subjects: List<String>? = null,
+    @SerializedName("description") val description: String? = null,
+)
+
+data class PublishLibraryRequestDto(
+    @SerializedName("description") val description: String? = null,
+    @SerializedName("subject") val subject: String? = null,
+    @SerializedName("subjects") val subjects: List<String>? = null,
+)
+
 data class ForkLibraryRequestDto(
     @SerializedName("name") val name: String? = null,
     @SerializedName("description") val description: String? = null,
+    @SerializedName("subject") val subject: String? = null,
+    @SerializedName("subjects") val subjects: List<String>? = null,
 )
 
 data class ForkStatsDto(

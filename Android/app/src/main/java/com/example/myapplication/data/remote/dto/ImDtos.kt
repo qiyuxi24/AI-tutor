@@ -280,8 +280,10 @@ data class ImLibraryCardPayload(
     val docCount: Int,
     val questionCount: Int,
     val forkCount: Int,
+    val subjects: List<String>? = null,
 ) {
     val isPublic: Boolean get() = visibility == "public"
+    fun resolvedSubjects(): List<String> = LibrarySubjectPolicy.resolveSubjects(subjects, subject)
 }
 
 data class ImNodeCardPayload(
@@ -367,6 +369,7 @@ data class ImMessageDto(
             docCount = p.optInt("doc_count"),
             questionCount = p.optInt("question_count"),
             forkCount = p.optInt("fork_count"),
+            subjects = p.optStringListOrNull("subjects"),
         )
     }
 
@@ -545,3 +548,12 @@ private fun JsonObject?.optLong(key: String): Long =
     runCatching {
         this?.get(key)?.takeIf { it.isJsonPrimitive }?.asLong ?: 0L
     }.getOrDefault(0L)
+
+private fun JsonObject?.optStringListOrNull(key: String): List<String>? =
+    runCatching {
+        val el = this?.get(key) ?: return null
+        if (!el.isJsonArray) return null
+        el.asJsonArray.mapNotNull { item ->
+            item?.takeIf { it.isJsonPrimitive && it.asJsonPrimitive.isString }?.asString
+        }
+    }.getOrNull()
