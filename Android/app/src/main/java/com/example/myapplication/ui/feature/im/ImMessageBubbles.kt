@@ -59,6 +59,7 @@ import com.example.myapplication.data.remote.dto.ImMessageDto
 import com.example.myapplication.data.remote.dto.ImNodeCardPayload
 import com.example.myapplication.data.remote.dto.ImReplyPreviewDto
 import com.example.myapplication.ui.components.AppCircularProgress
+import com.example.myapplication.ui.components.SubjectChipsRow
 import com.example.myapplication.ui.theme.AppShapes
 import com.example.myapplication.ui.theme.AppTheme
 import kotlinx.coroutines.Dispatchers
@@ -510,6 +511,14 @@ private fun ImLibraryCardBubbleContent(
             maxLines = 2,
             overflow = TextOverflow.Ellipsis,
         )
+        val cardSubjects = card.resolvedSubjects()
+        if (cardSubjects.isNotEmpty()) {
+            SubjectChipsRow(
+                subjects = cardSubjects,
+                maxVisible = 3,
+                compact = true,
+            )
+        }
         if (card.description.isNotBlank()) {
             Text(
                 text = card.description,

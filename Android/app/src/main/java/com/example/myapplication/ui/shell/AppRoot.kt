@@ -31,6 +31,7 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.myapplication.data.AppContainer
 import com.example.myapplication.data.im.ImRepository
 import com.example.myapplication.data.library.LibrarySessionState
+import com.example.myapplication.data.remote.ApiResult
 import com.example.myapplication.ui.feature.chat.ChatScreen
 import com.example.myapplication.ui.feature.chat.ChatUiState
 import com.example.myapplication.ui.feature.chat.ChatViewModel
@@ -216,6 +217,39 @@ fun AppScaffold(
             imRepository = container.imRepository,
             libraryState = libraryState,
             onSelectLibrary = container.libraryRepository::selectLibrary,
+            onCreateLibrary = { name, subjects, description ->
+                when (val res = container.libraryRepository.createLibrary(name, subjects, description)) {
+                    is ApiResult.Success -> null
+                    is ApiResult.Failure -> res.error.message
+                }
+            },
+            onUpdateLibrary = { libraryId, name, subjects, description ->
+                when (val res = container.libraryRepository.updateLibrary(libraryId, name, subjects, description)) {
+                    is ApiResult.Success -> {
+                        if (res.value.isPublic) discoverViewModel.refresh()
+                        null
+                    }
+                    is ApiResult.Failure -> res.error.message
+                }
+            },
+            onPublishLibrary = { libraryId, subjects, description ->
+                when (val res = container.libraryRepository.publishLibrary(libraryId, description, subjects)) {
+                    is ApiResult.Success -> {
+                        discoverViewModel.refresh()
+                        null
+                    }
+                    is ApiResult.Failure -> res.error.message
+                }
+            },
+            onUnpublishLibrary = { libraryId ->
+                when (val res = container.libraryRepository.unpublishLibrary(libraryId)) {
+                    is ApiResult.Success -> {
+                        discoverViewModel.refresh()
+                        null
+                    }
+                    is ApiResult.Failure -> res.error.message
+                }
+            },
             onOpenLibraryGroup = { libraryId ->
                 meCollabGroupError = null
                 imViewModel.openLibraryGroup(
@@ -319,6 +353,10 @@ private fun AppScaffoldContent(
     imRepository: ImRepository,
     libraryState: LibrarySessionState,
     onSelectLibrary: (String) -> Unit,
+    onCreateLibrary: suspend (name: String, subjects: List<String>, description: String) -> String?,
+    onUpdateLibrary: suspend (libraryId: String, name: String, subjects: List<String>, description: String) -> String?,
+    onPublishLibrary: suspend (libraryId: String, subjects: List<String>, description: String) -> String?,
+    onUnpublishLibrary: suspend (libraryId: String) -> String?,
     onOpenLibraryGroup: (String) -> Unit,
     meCollabGroupError: String?,
     onDismissMeCollabGroupError: () -> Unit,
@@ -476,6 +514,10 @@ private fun AppScaffoldContent(
                     libraryState = libraryState,
                     onSelectLibrary = onSelectLibrary,
                     onOpenLibraryGroup = onOpenLibraryGroup,
+                    onCreateLibrary = onCreateLibrary,
+                    onUpdateLibrary = onUpdateLibrary,
+                    onPublishLibrary = onPublishLibrary,
+                    onUnpublishLibrary = onUnpublishLibrary,
                     collabGroupError = meCollabGroupError,
                     onDismissCollabGroupError = onDismissMeCollabGroupError,
                     onRefreshLibraries = onRefreshLibraries,

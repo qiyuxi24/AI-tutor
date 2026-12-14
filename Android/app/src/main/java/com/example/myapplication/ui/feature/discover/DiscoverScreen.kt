@@ -16,7 +16,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
@@ -59,6 +58,7 @@ import androidx.compose.ui.unit.dp
 import com.example.myapplication.data.remote.dto.LibrarySummaryDto
 import com.example.myapplication.ui.components.AppCircularProgress
 import com.example.myapplication.ui.components.AppPrimaryButton
+import com.example.myapplication.ui.components.SubjectChipsRow
 import com.example.myapplication.ui.theme.AppDimens
 import com.example.myapplication.ui.theme.AppShapes
 import com.example.myapplication.ui.theme.AppTheme
@@ -504,7 +504,7 @@ private fun PlazaLibraryCard(
     onClick: () -> Unit,
 ) {
     val colors = AppTheme.colors
-    val subject = library.subjectOrEmpty()
+    val subjects = library.resolvedSubjects()
     val description = library.descriptionOrEmpty()
     val owner = library.ownerUsernameOrEmpty()
     val alreadyForked = !library.alreadyForkedLibraryId.isNullOrBlank()
@@ -519,36 +519,20 @@ private fun PlazaLibraryCard(
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        Row(
+        Text(
+            text = library.name.ifBlank { "未命名知识库" },
+            style = MaterialTheme.typography.titleMedium,
+            color = colors.textPrimary,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
             modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.Top,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            Text(
-                text = library.name.ifBlank { "未命名知识库" },
-                style = MaterialTheme.typography.titleMedium,
-                color = colors.textPrimary,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f),
+        )
+
+        if (subjects.isNotEmpty()) {
+            SubjectChipsRow(
+                subjects = subjects,
+                maxVisible = 2,
             )
-            if (subject.isNotBlank()) {
-                Box(
-                    modifier = Modifier
-                        .clip(AppShapes.extraSmall)
-                        .background(colors.soft)
-                        .padding(horizontal = 8.dp, vertical = 3.dp),
-                ) {
-                    Text(
-                        text = subject,
-                        style = MaterialTheme.typography.labelMedium,
-                        color = colors.purpleDeep,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.widthIn(max = 120.dp),
-                    )
-                }
-            }
         }
 
         if (description.isNotBlank()) {

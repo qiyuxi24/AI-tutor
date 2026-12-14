@@ -47,6 +47,7 @@ import com.example.myapplication.data.remote.dto.PlazaPreviewNodeDto
 import com.example.myapplication.data.remote.dto.PlazaPreviewQuizDto
 import com.example.myapplication.ui.components.AppCircularProgress
 import com.example.myapplication.ui.components.AppPrimaryButton
+import com.example.myapplication.ui.components.SubjectChipsRow
 import com.example.myapplication.ui.theme.AppDimens
 import com.example.myapplication.ui.theme.AppShapes
 import com.example.myapplication.ui.theme.AppTheme
@@ -127,13 +128,10 @@ fun PlazaDetailSheet(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
-                    val metaParts = buildList {
-                        summary?.subjectOrEmpty()?.takeIf { it.isNotBlank() }?.let { add(it) }
-                        summary?.ownerUsernameOrEmpty()?.takeIf { it.isNotBlank() }?.let { add("@$it") }
-                    }.joinToString(" · ")
-                    if (metaParts.isNotBlank()) {
+                    val ownerText = summary?.ownerUsernameOrEmpty()?.takeIf { it.isNotBlank() }?.let { "@$it" }.orEmpty()
+                    if (ownerText.isNotBlank()) {
                         Text(
-                            text = metaParts,
+                            text = ownerText,
                             style = MaterialTheme.typography.bodyMedium,
                             color = colors.textSecondary,
                             maxLines = 1,
@@ -367,6 +365,7 @@ fun PlazaDetailSheet(
 @Composable
 private fun DetailOverviewCard(library: LibrarySummaryDto) {
     val colors = AppTheme.colors
+    val subjects = library.resolvedSubjects()
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -376,6 +375,10 @@ private fun DetailOverviewCard(library: LibrarySummaryDto) {
             .padding(14.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
+        if (subjects.isNotEmpty()) {
+            SubjectChipsRow(subjects = subjects)
+        }
+
         Text(
             text = library.descriptionOrEmpty().ifBlank { "作者暂未填写知识库简介" },
             style = MaterialTheme.typography.bodyMedium,
