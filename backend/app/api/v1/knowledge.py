@@ -6,7 +6,7 @@ API 层只负责：参数校验、HTTP 状态控制、调用 KnowledgeGraph 方�
 每个请求通过 JWT 识别当前用户，创建隔离的 KnowledgeGraph 实例。
 
 接口清单：
-  GET    /knowledge/events                   - 图谱写通道事件流（SSE，?token=）
+  GET    /knowledge/events                   - 统一实时事件流（SSE，Authorization: Bearer 优先 + ?token= 兼容）
   GET    /knowledge/graph                    - 获取图谱（可选 ?subject= / ?subject=&board= 切片）
   DELETE /knowledge/graph                    - 删除整个学科图谱（?subject=，不可撤销，不动知识库原文）
   PATCH  /knowledge/subject                  - 学科改名（{"old_name","new_name"}，只改课名）
@@ -44,11 +44,13 @@ API 层只负责：参数校验、HTTP 状态控制、调用 KnowledgeGraph 方�
 无前端入口，是给运维脚本与人工调用的接口（见 docs/归档/知识图谱/知识图谱_模块结构与封装调研.md §6）。
 """
 
+import asyncio
 import inspect
 import logging
+import time
 from urllib.parse import quote
 
-from fastapi import APIRouter, HTTPException, Depends, Body, Query
+from fastapi import APIRouter, HTTPException, Depends, Body, Header, Query, status
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 from app.core.kg_taxonomy import assign_taxonomy
@@ -66,7 +68,8 @@ from app.core.kb import timeline as kb_timeline
 from app.core.kb.kb_manager import kb_manager
 from app.core.error_codes import ErrorCode, log_error
 from app.core.quiz.quiz_store import quiz_manager
-from app.core.auth import get_current_user, get_current_user_from_token
+from app.core import auth as auth_mod
+from app.core.auth import get_current_user
 from app.core.library_access import LibraryContext, require_library_access, unwrap_library_ctx
 from app.core.library_collab import (
     DELETED_USER_NAME,
@@ -80,7 +83,13 @@ from app.core.library_collab import (
     notify_library_members,
     release_node_lock,
 )
-from app.core.event_bus import GRAPH_UPDATED, NODE_LOCK_CHANGED, broadcast, subscribe
+from app.core.event_bus import (
+    GRAPH_UPDATED,
+    NODE_LOCK_CHANGED,
+    SSE_HEARTBEAT_SECONDS,
+    broadcast,
+    subscribe,
+)
 from app.core import notices
 from app.core.graph_analyzer import GraphAnalyzer
 from app.models.schemas import (
@@ -286,28 +295,94 @@ SECTION_EDIT_MAX_CHARS = 2_000_000
 
 
 # ══════════════════════════════════════════════════════════════════
-#  SSE 事件推送
+#  SSE 事件推送（统一单通道：知识图谱 / 通知 / 协作锁 / IM 实时事件）
 # ══════════════════════════════════════════════════════════════════
 
+_SSE_RECHECK_HEARTBEATS = 4
+
+
+def _get_sse_auth(
+    authorization: str | None = Header(default=None),
+    token: str | None = Query(default=None),
+) -> tuple[int, float]:
+    """统一 SSE 鉴权依赖：优先读取 `Authorization: Bearer <jwt>`，其次兼容 `?token=<jwt>`。"""
+    raw_token: str | None = None
+    if authorization is not None and authorization.strip():
+        scheme, _, creds = authorization.strip().partition(" ")
+        if scheme.lower() != "bearer" or not creds.strip():
+            detail = log_error(ErrorCode.AUTH_TOKEN_INVALID, detail="无效的 Authorization 头")
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail=detail,
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+        raw_token = creds.strip()
+    elif token is not None and token.strip():
+        raw_token = token.strip()
+
+    if not raw_token:
+        detail = log_error(ErrorCode.AUTH_TOKEN_INVALID, detail="缺少身份凭证")
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail=detail,
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    return auth_mod.decode_token_with_exp(raw_token)
+
+
+async def _authenticated_event_stream(
+    user_id: int,
+    token_exp: float,
+    *,
+    heartbeat_seconds: float | None = None,
+    recheck_every_heartbeats: int = _SSE_RECHECK_HEARTBEATS,
+):
+    """带周期鉴权复核（每 4 次保活心跳约 60s）与淘汰优雅收尾的 SSE 生成器。"""
+    interval = SSE_HEARTBEAT_SECONDS if heartbeat_seconds is None else float(heartbeat_seconds)
+    recheck_wall = max(interval * recheck_every_heartbeats, 0.0)
+    heartbeat_count = 0
+    last_check = time.monotonic()
+
+    gen = subscribe(user_id=user_id, heartbeat_seconds=heartbeat_seconds)
+    try:
+        async for frame in gen:
+            is_heartbeat = frame.startswith(":")
+            if is_heartbeat:
+                heartbeat_count += 1
+            now_mono = time.monotonic()
+            if heartbeat_count >= recheck_every_heartbeats or (
+                recheck_wall > 0 and (now_mono - last_check) >= recheck_wall
+            ):
+                if not (time.time() < token_exp):
+                    break
+                try:
+                    await asyncio.to_thread(auth_mod._ensure_user_active, user_id)
+                except Exception:  # noqa: BLE001
+                    break
+                heartbeat_count = 0
+                last_check = now_mono
+            yield frame
+    finally:
+        await gen.aclose()
+
+
 @router.get("/knowledge/events")
-async def knowledge_events(user_id: int = Depends(get_current_user_from_token)):
+async def knowledge_events(auth: tuple[int, float] = Depends(_get_sse_auth)):
     """
-    图谱写通道事件流（SSE）。需通过 URL query 参数传入 JWT token。
-    前端通过 EventSource 连接此端点，当图谱数据变更时自动收到通知并刷新。
-    事件格式：data: {"type": "graph_updated", ...}\n\n
-
-    由于 EventSource 不支持自定义请求头，通过 URL query 参数 ?token=xxx 传递 JWT。
-
-    2026-09-14 改为**按用户订阅**（原来是 subscribe() 全局队列）：
-      - 必要：对话内出题完成的 `quiz_ready` 事件带题目内容，走 per-user 路由，
-        全局队列收不到（notify 只投该用户队列）；
-      - 顺带修掉一个既有泄漏：全局广播的 graph_updated 会被所有在线用户都收到。
-      全局广播仍能到达（broadcast 同时投递到每个用户队列），所以 graph_updated 行为不变。
-
-    ⚠️ 这条连接**会断**（切页 / 网络抖动 / 后端重载）。断开期间由 `notify` 落库的通知
-      不会被丢：客户端重连后经 GET /knowledge/notices/pending 补拉（见 core/notices.py）。
+    统一 SSE 实时事件流（图谱 / 出题 / 协作锁 / IM 实时消息）。
+    认证优先读取 `Authorization: Bearer <jwt>`（Android 专用），兼容 `?token=<jwt>`（Web EventSource）。
+    事件格式：`data: {"type": "<event_type>", ...}\\n\\n`（不发 `event:` 行）。
+    每 4 次保活心跳（约 60s）复核 JWT `exp` 与账号活跃态，失效或被淘汰即优雅断开。
     """
-    return StreamingResponse(subscribe(user_id=user_id), media_type="text/event-stream")
+    user_id, token_exp = auth
+    return StreamingResponse(
+        _authenticated_event_stream(user_id=user_id, token_exp=token_exp),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+        },
+    )
 
 
 @router.get("/knowledge/notices/pending")

@@ -378,6 +378,8 @@ async def subscribe(
        间隔取 15s：远小于 300s，也小于 `_USER_QUEUE_TTL`，同时不至于太吵。
     """
     interval = SSE_HEARTBEAT_SECONDS if heartbeat_seconds is None else heartbeat_seconds
+    # 立即捕获当前运行的事件循环，避免同步线程池路由（如 IM 发消息）在首条连接建立后找不到 loop
+    _ensure_loop()
 
     async def _next_frame(q: "asyncio.Queue") -> Optional[str]:
         """等一条事件；超时则返回保活帧；收到淘汰哨兵返回 None 结束流。"""

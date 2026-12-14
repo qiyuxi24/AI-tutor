@@ -314,6 +314,34 @@ def test_subscribe_eviction_drains_full_256_queue_so_slow_reader_exits_immediate
     _reset_state()
 
 
+def test_subscribe_captures_running_loop_for_threadpool_notify():
+    """subscribe() 进入即捕获主事件循环，使同步线程池路由调用 notify() 不丢实时 IM 事件。"""
+    import threading
+
+    _reset_state()
+    assert event_bus._loop is None
+    received = []
+
+    async def _run():
+        gen = subscribe(user_id=95, heartbeat_seconds=2.0)
+        collector = asyncio.ensure_future(_collect_all(gen, received, max_events=1))
+        await asyncio.sleep(0.05)
+
+        def _sync_worker():
+            notify(95, event_bus.IM_MESSAGE_CREATED, {"conversation_id": "c1"}, persist=False)
+
+        t = threading.Thread(target=_sync_worker)
+        t.start()
+        t.join(timeout=2.0)
+        await asyncio.wait_for(collector, timeout=1.0)
+
+    asyncio.run(_run())
+    assert len(received) == 1
+    assert received[0]["type"] == event_bus.IM_MESSAGE_CREATED
+    assert received[0]["conversation_id"] == "c1"
+    _reset_state()
+
+
 # ── 新增：公开接口 + 线程安全 + 消费者排空模式 ──
 
 

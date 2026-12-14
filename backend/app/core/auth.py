@@ -97,6 +97,29 @@ def get_current_user_from_token(token: str) -> int:
     return user_id
 
 
+def decode_token_with_exp(token: str) -> tuple[int, float]:
+    """解码 JWT 并校验账号活跃状态，返回 `(user_id, exp_epoch_seconds)`（供长连接 SSE 周期复核）。"""
+    try:
+        payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
+        user_id_str: str | None = payload.get("sub")
+        if user_id_str is None:
+            raise ValueError("token payload 缺少 sub 字段")
+        user_id = int(user_id_str)
+        exp_raw = payload.get("exp")
+        if exp_raw is None:
+            raise ValueError("token payload 缺少 exp 字段")
+        exp_ts = float(exp_raw)
+    except (JWTError, ValueError, TypeError) as exc:
+        detail = log_error(ErrorCode.AUTH_TOKEN_INVALID, detail=str(exc))
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail=detail,
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    _ensure_user_active(user_id)
+    return user_id, exp_ts
+
+
 def _users_db_path():
     """users 表所在库的取径（唯一声明处 = `core/storage.py`）。
 
