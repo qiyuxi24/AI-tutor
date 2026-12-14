@@ -588,7 +588,7 @@ describe('ImContactsPane 内联隐私开关与 403 [E-IM-003] 一键加好友', 
       },
     })
 
-    const newDmBtn = mounted.host.querySelector('button[aria-label="发起私聊"]')
+    const newDmBtn = mounted.host.querySelector('button[aria-label="发起私聊或创建群聊"]')
     newDmBtn.click()
     await flush()
 
@@ -876,11 +876,29 @@ describe('ActivityBar 消息角标与 LibraryCollabModal 协作群入口', () =>
     const textarea = mounted.host.querySelector('textarea[aria-label="消息输入框"]')
     expect(textarea.value).toBe('@bob ')
 
-    // 4. 新建群聊弹窗群名 maxlength=40
-    const newGrpBtn = mounted.host.querySelector('button[aria-label="创建群聊"]')
-    newGrpBtn.click()
+    // 4. 左侧栏顶部仅保留单一「+」新建入口，通讯录概览无重复新建按钮；打开弹窗切群聊校验 maxlength=40
+    const actionBtns = mounted.host.querySelectorAll('.im-sb-actions button')
+    expect(actionBtns.length).toBe(1)
+    const newConvBtn = mounted.host.querySelector('button[aria-label="发起私聊或创建群聊"]')
+    expect(newConvBtn).toBeTruthy()
+    newConvBtn.click()
+    await flush()
+    const createDialog = mounted.host.querySelector('.im-dialog')
+    const grpTab = [...createDialog.querySelectorAll('[role="tab"]')].find((t) =>
+      t.textContent.includes('创建群聊'),
+    )
+    expect(grpTab).toBeTruthy()
+    grpTab.click()
     await flush()
     const grpInput = mounted.host.querySelector('#im-group-name-input')
     expect(grpInput.getAttribute('maxlength')).toBe('40')
+
+    // 切到通讯录 Tab 验证左侧概览不再渲染重复的「发起新私聊 / 创建学习群聊」按钮
+    const contactsTab = [...mounted.host.querySelectorAll('.im-sb-tab')].find((t) =>
+      t.textContent.includes('通讯录'),
+    )
+    contactsTab.click()
+    await flush()
+    expect(mounted.host.querySelector('.im-cs-quick')).toBeNull()
   })
 })

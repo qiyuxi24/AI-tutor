@@ -8,7 +8,7 @@ import { computed } from 'vue'
 import { useImStore } from '../../stores/imStore.js'
 import AppIcon from '../AppIcon.vue'
 
-const emit = defineEmits(['create-dm', 'create-group', 'select-conversation'])
+const emit = defineEmits(['create-conversation', 'select-conversation'])
 
 const imStore = useImStore()
 
@@ -105,18 +105,9 @@ function handleSelectConv(conv) {
         <button
           type="button"
           class="btn btn-icon im-sb-icon-btn"
-          title="发起私聊"
-          aria-label="发起私聊"
-          @click="emit('create-dm')"
-        >
-          <AppIcon name="userPlus" :size="15" />
-        </button>
-        <button
-          type="button"
-          class="btn btn-icon im-sb-icon-btn"
-          title="创建群聊"
-          aria-label="创建群聊"
-          @click="emit('create-group')"
+          title="发起私聊 / 创建群聊"
+          aria-label="发起私聊或创建群聊"
+          @click="emit('create-conversation')"
         >
           <AppIcon name="plus" :size="15" />
         </button>
@@ -154,7 +145,7 @@ function handleSelectConv(conv) {
           <AppIcon name="messagesSquare" :size="26" />
           <p class="im-sb-empty-title">暂无会话</p>
           <p class="im-sb-empty-desc">发起私聊、创建学习群，或加入知识库协作群开始交流</p>
-          <button type="button" class="btn btn-primary-soft btn-sm" @click="emit('create-dm')">
+          <button type="button" class="btn btn-primary-soft btn-sm" @click="emit('create-conversation')">
             <AppIcon name="plus" :size="13" />
             <span>发起会话</span>
           </button>
@@ -243,17 +234,6 @@ function handleSelectConv(conv) {
       <p class="im-cs-hint">
         在右侧通讯录面板中可搜索用户、处理好友申请、管理好友，并随时调整陌生人隐私防线。
       </p>
-
-      <div class="im-cs-quick">
-        <button type="button" class="btn btn-secondary btn-sm btn-block" @click="emit('create-dm')">
-          <AppIcon name="messagesSquare" :size="14" />
-          <span>发起新私聊</span>
-        </button>
-        <button type="button" class="btn btn-primary-soft btn-sm btn-block" @click="emit('create-group')">
-          <AppIcon name="users" :size="14" />
-          <span>创建学习群聊</span>
-        </button>
-      </div>
     </div>
   </aside>
 </template>
@@ -611,11 +591,5 @@ function handleSelectConv(conv) {
   font-size: 12px;
   line-height: 1.6;
   color: var(--color-text-placeholder);
-}
-
-.im-cs-quick {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
 }
 </style>

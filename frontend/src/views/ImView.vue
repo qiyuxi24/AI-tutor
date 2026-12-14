@@ -58,8 +58,7 @@ function handleShareCard(cardPayload) {
 <template>
   <div class="im-view" data-view="im">
     <ImSidebar
-      @create-dm="openCreate('dm')"
-      @create-group="openCreate('group')"
+      @create-conversation="openCreate('dm')"
       @select-conversation="handleSelectConversation"
     />
 
