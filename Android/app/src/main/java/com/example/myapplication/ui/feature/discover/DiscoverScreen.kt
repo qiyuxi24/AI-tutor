@@ -67,7 +67,7 @@ import com.example.myapplication.ui.theme.AppTheme
  * 「发现」知识库广场主界面。
  *
  * 支持关键词搜索、学科横向筛选 Chip、热度/最新排序、下拉刷新、分页加载，
- * 点击卡片弹出单一可滚动 [PlazaDetailSheet] 预览与一键 Fork。
+ * 点击卡片通过顶层提升的 [PlazaDetailSheet]（位于 `AppRoot.kt`）弹出详情预览与一键 Fork。
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -83,9 +83,6 @@ fun DiscoverScreen(
     onRetry: () -> Unit,
     onLoadMore: () -> Unit,
     onOpenDetail: (String) -> Unit,
-    onDismissDetail: () -> Unit,
-    onForkCurrentDetail: () -> Unit,
-    onSwitchToForkedAndChat: (String) -> Unit,
     onDismissStatusNotice: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -350,18 +347,6 @@ fun DiscoverScreen(
                 }
             }
         }
-    }
-
-    if (state.isDetailSheetVisible) {
-        PlazaDetailSheet(
-            state = state,
-            onDismiss = onDismissDetail,
-            onRetryDetail = {
-                state.detailTargetId?.let(onOpenDetail)
-            },
-            onFork = onForkCurrentDetail,
-            onSwitchToForkedAndChat = onSwitchToForkedAndChat,
-        )
     }
 }
 

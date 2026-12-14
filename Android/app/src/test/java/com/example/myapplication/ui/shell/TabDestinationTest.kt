@@ -7,15 +7,15 @@ import org.junit.Test
 class TabDestinationTest {
 
     @Test
-    fun `底栏包含 6 个 Tab 且顺序与文案符合窄屏规范`() {
+    fun `底栏包含 7 个 Tab 且顺序与文案符合窄屏规范`() {
         val entries = TabDestination.entries
-        assertEquals(6, entries.size)
+        assertEquals(7, entries.size)
         assertEquals(
-            listOf("chat", "discover", "progress", "graph", "quiz", "me"),
+            listOf("chat", "discover", "im", "progress", "graph", "quiz", "me"),
             entries.map { it.route },
         )
         assertEquals(
-            listOf("AI-tutor", "发现", "进度", "图谱", "出题", "我的"),
+            listOf("AI-tutor", "发现", "消息", "进度", "图谱", "出题", "我的"),
             entries.map { it.label },
         )
     }
@@ -28,10 +28,22 @@ class TabDestinationTest {
     }
 
     @Test
-    fun `fromRoute 正确恢复 discover 与未知 route 返回 null`() {
+    fun `fromRoute 正确恢复 discover 与 im，未知 route 返回 null`() {
         assertEquals(TabDestination.Discover, TabDestination.fromRoute("discover"))
+        assertEquals(TabDestination.Messages, TabDestination.fromRoute("im"))
         assertEquals(TabDestination.Graph, TabDestination.fromRoute("graph"))
         assertNull(TabDestination.fromRoute("unknown"))
         assertNull(TabDestination.fromRoute(null))
+    }
+
+    @Test
+    fun `formatBottomBarBadge 正确格式化 0、1 到 99 与 99+ 未读角标`() {
+        assertNull(formatBottomBarBadge(-3))
+        assertNull(formatBottomBarBadge(0))
+        assertEquals("1", formatBottomBarBadge(1))
+        assertEquals("42", formatBottomBarBadge(42))
+        assertEquals("99", formatBottomBarBadge(99))
+        assertEquals("99+", formatBottomBarBadge(100))
+        assertEquals("99+", formatBottomBarBadge(512))
     }
 }

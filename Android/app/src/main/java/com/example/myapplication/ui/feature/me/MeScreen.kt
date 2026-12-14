@@ -23,7 +23,9 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.Logout
 import androidx.compose.material.icons.outlined.AutoStories
 import androidx.compose.material.icons.outlined.CheckCircle
+import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.ForkRight
+import androidx.compose.material.icons.outlined.Forum
 import androidx.compose.material.icons.outlined.PersonOutline
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material3.AlertDialog
@@ -61,6 +63,9 @@ fun MeScreen(
     userName: String = "",
     libraryState: LibrarySessionState = LibrarySessionState(),
     onSelectLibrary: (String) -> Unit = {},
+    onOpenLibraryGroup: (String) -> Unit = {},
+    collabGroupError: String? = null,
+    onDismissCollabGroupError: () -> Unit = {},
     onRefreshLibraries: () -> Unit = {},
     onLogout: () -> Unit = {},
     modifier: Modifier = Modifier,
@@ -177,6 +182,36 @@ fun MeScreen(
             }
         }
 
+        if (collabGroupError != null) {
+            item(key = "me_collab_group_error") {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(AppShapes.small)
+                        .background(colors.card)
+                        .border(1.dp, MaterialTheme.colorScheme.error, AppShapes.small)
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        text = collabGroupError,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.error,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Icon(
+                        imageVector = Icons.Outlined.Close,
+                        contentDescription = "关闭提示",
+                        tint = MaterialTheme.colorScheme.error,
+                        modifier = Modifier
+                            .size(16.dp)
+                            .clickable(role = Role.Button, onClick = onDismissCollabGroupError),
+                    )
+                }
+            }
+        }
+
         if (libraryState.error != null) {
             item(key = "me_libraries_error") {
                 Row(
@@ -228,6 +263,7 @@ fun MeScreen(
                     library = lib,
                     isActive = lib.id == libraryState.activeLibraryId,
                     onClick = { onSelectLibrary(lib.id) },
+                    onOpenCollabGroup = { onOpenLibraryGroup(lib.id) },
                 )
             }
         }
@@ -297,6 +333,7 @@ private fun MyLibraryCard(
     library: LibrarySummaryDto,
     isActive: Boolean,
     onClick: () -> Unit,
+    onOpenCollabGroup: () -> Unit,
 ) {
     val colors = AppTheme.colors
     val subject = library.subjectOrEmpty()
@@ -394,10 +431,47 @@ private fun MyLibraryCard(
             }
         }
 
-        Text(
-            text = "${library.nodeCount} 节点 · ${library.docCount} 资料 · ${library.questionCount} 题",
-            style = MaterialTheme.typography.bodyMedium,
-            color = colors.textSecondary,
-        )
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text(
+                text = "${library.nodeCount} 节点 · ${library.docCount} 资料 · ${library.questionCount} 题",
+                style = MaterialTheme.typography.bodyMedium,
+                color = colors.textSecondary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            val isSharedCollab = library.memberCount > 1 || !library.isOwned
+            Row(
+                modifier = Modifier
+                    .clip(AppShapes.extraSmall)
+                    .background(if (isSharedCollab) colors.soft else colors.fill)
+                    .border(
+                        width = 1.dp,
+                        color = if (isSharedCollab) colors.softBorder else colors.line,
+                        shape = AppShapes.extraSmall,
+                    )
+                    .clickable(role = Role.Button, onClick = onOpenCollabGroup)
+                    .padding(horizontal = 9.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Outlined.Forum,
+                    contentDescription = null,
+                    tint = if (isSharedCollab) colors.purpleDeep else colors.textSecondary,
+                    modifier = Modifier.size(13.dp),
+                )
+                Text(
+                    text = if (isSharedCollab) "进入协作群聊" else "协作群聊",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (isSharedCollab) colors.purpleDeep else colors.textSecondary,
+                    maxLines = 1,
+                )
+            }
+        }
     }
 }

@@ -11,6 +11,7 @@ import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.ModalNavigationDrawer
 import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -21,10 +22,14 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalDensity
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.myapplication.data.AppContainer
+import com.example.myapplication.data.im.ImRepository
 import com.example.myapplication.data.library.LibrarySessionState
 import com.example.myapplication.ui.feature.chat.ChatScreen
 import com.example.myapplication.ui.feature.chat.ChatUiState
@@ -34,7 +39,12 @@ import com.example.myapplication.ui.feature.chat.KbContextSheet
 import com.example.myapplication.ui.feature.discover.DiscoverScreen
 import com.example.myapplication.ui.feature.discover.DiscoverUiState
 import com.example.myapplication.ui.feature.discover.DiscoverViewModel
+import com.example.myapplication.ui.feature.discover.PlazaDetailSheet
 import com.example.myapplication.ui.feature.graph.GraphScreen
+import com.example.myapplication.ui.feature.im.ImChatRoomScreen
+import com.example.myapplication.ui.feature.im.ImScreen
+import com.example.myapplication.ui.feature.im.ImUiState
+import com.example.myapplication.ui.feature.im.ImViewModel
 import com.example.myapplication.ui.feature.login.LoginScreen
 import com.example.myapplication.ui.feature.login.LoginViewModel
 import com.example.myapplication.ui.feature.me.MeScreen
@@ -45,12 +55,6 @@ import kotlinx.coroutines.launch
 
 /**
  * App 的最外层：决定显示"登录页"还是"主界面"。
- *
- * 登录墙的做法：**不引入路由库**。参考 `frontend/src/router/index.js` 的同一思路
- * —— 登录页由最外层按"有没有会话"条件渲染，而不是一条 `/login` 路由 + 守卫。
- * 少一层导航，也让"登录成功后自动进主界面"变成一次状态变化而不是 `navigate()`。
- *
- * @param container 进程级依赖（唯一实例，来自 `AiTutorApplication`）
  */
 @Composable
 fun AppRoot(container: AppContainer) {
@@ -60,7 +64,6 @@ fun AppRoot(container: AppContainer) {
     val loginState by loginViewModel.uiState.collectAsState()
 
     if (loginState.loggedInAs != null) {
-        // 已登录 → 主界面。把用户名与登出入口传下去，避免子页各自读写会话。
         AppScaffold(
             container = container,
             userName = loginState.loggedInAs.orEmpty(),
@@ -78,9 +81,10 @@ fun AppRoot(container: AppContainer) {
 }
 
 /**
- * 主界面壳：左侧会话抽屉 + 内容区 + 底栏。
+ * 主界面壳：左侧会话抽屉 + 内容区 + 底栏 + 提升至顶层的 [PlazaDetailSheet] 与 [KbContextSheet]。
  *
- * `ChatViewModel` 以 `chat:$userName` 作为 key：切换账号时绝不复用上一个账号的对话列表与流状态。
+ * `ChatViewModel` / `DiscoverViewModel` / `ImViewModel` 均以 `$userName` 作为 key，
+ * 确保切换账号时彻底隔离各自的内存状态与实时流。
  */
 @Composable
 fun AppScaffold(
@@ -88,8 +92,6 @@ fun AppScaffold(
     userName: String,
     onLogout: () -> Unit,
 ) {
-    // rememberSaveable：进程被系统回收后恢复选中的 tab，
-    // 否则用户做题做到一半切出去回来会被弹回"对话"。
     var currentRoute by rememberSaveable { mutableStateOf(TabDestination.Default.route) }
     val current = TabDestination.fromRoute(currentRoute) ?: TabDestination.Default
 
@@ -107,19 +109,61 @@ fun AppScaffold(
         ),
     )
     val discoverState by discoverViewModel.uiState.collectAsState()
+
+    val imViewModel: ImViewModel = viewModel(
+        key = "im:$userName",
+        factory = ImViewModel.factory(
+            repository = container.imRepository,
+            ownerUserName = userName,
+        ),
+    )
+    val imState by imViewModel.uiState.collectAsState()
     val libraryState by container.libraryRepository.state.collectAsState()
 
     val drawerState = rememberDrawerState(initialValue = DrawerValue.Closed)
     val scope = rememberCoroutineScope()
     val imeVisible = WindowInsets.ime.getBottom(LocalDensity.current) > 0
     var showKbPicker by remember { mutableStateOf(false) }
+    var meCollabGroupError by remember(userName) { mutableStateOf<String?>(null) }
 
+    // 登录后启动知识库与 IM 实时通道
     LaunchedEffect(userName) {
         container.libraryRepository.refresh(userName)
+        container.imRepository.start(userName)
+    }
+
+    // 前后台恢复时触发 IM 增量补偿（会话 + 活跃房间尾部 30 条 + recalled_ids）
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner, userName) {
+        var resumedOnce = false
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                if (resumedOnce) {
+                    scope.launch { container.imRepository.syncOnReconnect() }
+                } else {
+                    resumedOnce = true
+                }
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+        }
+    }
+
+    val switchToLibrary: (String) -> Unit = { targetLibraryId ->
+        container.libraryRepository.selectLibrary(targetLibraryId, allowUncached = true)
+        if (container.libraryRepository.state.value.libraries.none { it.id == targetLibraryId }) {
+            scope.launch {
+                container.libraryRepository.selectAndRefreshIfMissing(userName, targetLibraryId)
+            }
+        }
     }
 
     val handleLogout: () -> Unit = {
+        meCollabGroupError = null
         chatViewModel.stopStreaming()
+        container.imRepository.clear()
         container.libraryRepository.clear()
         onLogout()
     }
@@ -164,13 +208,42 @@ fun AppScaffold(
             chatViewModel = chatViewModel,
             discoverState = discoverState,
             discoverViewModel = discoverViewModel,
+            imState = imState,
+            imViewModel = imViewModel,
+            imRepository = container.imRepository,
             libraryState = libraryState,
             onSelectLibrary = container.libraryRepository::selectLibrary,
-            onSwitchToForkedLibrary = { forkedLibraryId ->
-                container.libraryRepository.selectLibrary(forkedLibraryId, allowUncached = true)
-                if (container.libraryRepository.state.value.libraries.none { it.id == forkedLibraryId }) {
-                    scope.launch {
-                        container.libraryRepository.selectAndRefreshIfMissing(userName, forkedLibraryId)
+            onOpenLibraryGroup = { libraryId ->
+                meCollabGroupError = null
+                imViewModel.openLibraryGroup(
+                    libraryId = libraryId,
+                    onOpened = {
+                        meCollabGroupError = null
+                        currentRoute = TabDestination.Messages.route
+                    },
+                    onError = { err ->
+                        meCollabGroupError = err
+                    },
+                )
+            },
+            meCollabGroupError = meCollabGroupError,
+            onDismissMeCollabGroupError = { meCollabGroupError = null },
+            onOpenLibraryCardFromIm = { libraryId, isPublic ->
+                val isOwnedOrMember = libraryState.libraries.any { it.id == libraryId }
+                when {
+                    isOwnedOrMember -> {
+                        switchToLibrary(libraryId)
+                        imViewModel.closeConversation()
+                        currentRoute = TabDestination.Chat.route
+                    }
+
+                    isPublic -> {
+                        // 公开库唤起提升至顶层的 PlazaDetailSheet
+                        discoverViewModel.openDetail(libraryId)
+                    }
+
+                    else -> {
+                        imViewModel.showStatusMessage("该知识库当前为私密")
                     }
                 }
             },
@@ -205,6 +278,24 @@ fun AppScaffold(
             onDismiss = { showKbPicker = false },
         )
     }
+
+    // 提升至 AppScaffold 层的共享 PlazaDetailSheet（「发现」广场与「消息」知识库分享卡片共用）
+    if (discoverState.isDetailSheetVisible) {
+        PlazaDetailSheet(
+            state = discoverState,
+            onDismiss = discoverViewModel::dismissDetail,
+            onRetryDetail = {
+                discoverState.detailTargetId?.let(discoverViewModel::openDetail)
+            },
+            onFork = discoverViewModel::forkCurrentDetail,
+            onSwitchToForkedAndChat = { forkedLibraryId ->
+                switchToLibrary(forkedLibraryId)
+                discoverViewModel.dismissDetail()
+                imViewModel.closeConversation()
+                currentRoute = TabDestination.Chat.route
+            },
+        )
+    }
 }
 
 /**
@@ -220,23 +311,29 @@ private fun AppScaffoldContent(
     chatViewModel: ChatViewModel,
     discoverState: DiscoverUiState,
     discoverViewModel: DiscoverViewModel,
+    imState: ImUiState,
+    imViewModel: ImViewModel,
+    imRepository: ImRepository,
     libraryState: LibrarySessionState,
     onSelectLibrary: (String) -> Unit,
-    onSwitchToForkedLibrary: (String) -> Unit,
+    onOpenLibraryGroup: (String) -> Unit,
+    meCollabGroupError: String?,
+    onDismissMeCollabGroupError: () -> Unit,
+    onOpenLibraryCardFromIm: (libraryId: String, isPublic: Boolean) -> Unit,
     onRefreshLibraries: () -> Unit,
     onOpenDrawer: () -> Unit,
     onOpenKbPicker: () -> Unit,
     onLogout: () -> Unit,
 ) {
     val colors = AppTheme.colors
-    val showBottomBar = !(current == TabDestination.Chat && imeVisible)
+    val showBottomBar = !(current == TabDestination.Chat && imeVisible) &&
+        !(current == TabDestination.Messages && imState.isInChatRoom)
 
     Column(
         modifier = Modifier
             .fillMaxSize()
             .background(colors.page),
     ) {
-        // 内容区吃掉剩余高度；底栏自然落在底部（输入法弹起时收起底栏，留出最大阅读视口）。
         Box(
             modifier = Modifier
                 .fillMaxWidth()
@@ -258,10 +355,8 @@ private fun AppScaffoldContent(
                         onToggleToolbar = chatViewModel::toggleMessageToolbar,
                         onDismissToolbar = chatViewModel::dismissToolbar,
                         onQuote = { messageId, selected ->
-                            // selected == null → 没划词，用整条正文
                             val whole = chatState.messages.firstOrNull { it.id == messageId }
                             val text = selected ?: whole?.content.orEmpty()
-                            // 用户消息可能含引用协议标签，引用时只取正文部分
                             val clean = if (whole?.role == com.example.myapplication.data.chat.ChatMessage.Role.User) {
                                 com.example.myapplication.ui.feature.chat.QuotedMessageBuilder
                                     .split(text).second
@@ -291,15 +386,85 @@ private fun AppScaffoldContent(
                     onRetry = discoverViewModel::retry,
                     onLoadMore = discoverViewModel::loadMore,
                     onOpenDetail = discoverViewModel::openDetail,
-                    onDismissDetail = discoverViewModel::dismissDetail,
-                    onForkCurrentDetail = discoverViewModel::forkCurrentDetail,
-                    onSwitchToForkedAndChat = { forkedLibraryId ->
-                        onSwitchToForkedLibrary(forkedLibraryId)
-                        discoverViewModel.dismissDetail()
-                        onSelectTab(TabDestination.Chat)
-                    },
                     onDismissStatusNotice = discoverViewModel::dismissStatusNotice,
                 )
+
+                TabDestination.Messages -> {
+                    if (imState.isInChatRoom) {
+                        ImChatRoomScreen(
+                            state = imState,
+                            repository = imRepository,
+                            userLibraries = libraryState.libraries,
+                            onBack = imViewModel::closeConversation,
+                            onLoadOlder = imViewModel::loadOlderMessages,
+                            onListAtBottomChanged = imViewModel::onListAtBottomChanged,
+                            onComposerTextChange = imViewModel::onComposerTextChange,
+                            onSendText = imViewModel::sendTextMessage,
+                            onSendAttachment = { name, mime, size, kind, provider ->
+                                imViewModel.sendAttachment(name, mime, size, kind, provider)
+                            },
+                            onSendLibraryCard = { libId -> imViewModel.sendLibraryCard(libId) },
+                            onSendNodeCard = { libId, nodeId -> imViewModel.sendNodeCard(libId, nodeId) },
+                            onLoadLibraryNodes = imViewModel::loadLibraryNodesForShare,
+                            onSetReplyTarget = imViewModel::setReplyTarget,
+                            onToggleMentionPicker = imViewModel::toggleMentionPicker,
+                            onAddMentionMember = imViewModel::addMentionMember,
+                            onSelectMentionAll = imViewModel::selectMentionAll,
+                            onClearMentions = imViewModel::clearMentions,
+                            onRecallMessage = imViewModel::recallMessage,
+                            onRenameGroup = { name -> imViewModel.renameActiveGroup(name) },
+                            onAddGroupMembers = { names -> imViewModel.addMembersToActiveGroup(usernames = names) },
+                            onRemoveGroupMember = { uid ->
+                                imViewModel.removeMemberFromActiveGroup(uid) {
+                                    imViewModel.closeConversation()
+                                }
+                            },
+                            onDissolveGroup = {
+                                imViewModel.dissolveActiveGroup {
+                                    imViewModel.closeConversation()
+                                }
+                            },
+                            onOpenMemberDm = { uid -> imViewModel.openDm(targetUserId = uid) },
+                            onOpenLibraryCard = onOpenLibraryCardFromIm,
+                            onSendFriendRequest = { uid, uname ->
+                                imViewModel.sendFriendRequest(targetUserId = uid, targetUsername = uname)
+                            },
+                            onShowStatus = imViewModel::showStatusMessage,
+                            onClearGroupActionError = imViewModel::clearGroupActionError,
+                            onDismissPrivacyBlock = imViewModel::dismissPrivacyBlockPrompt,
+                            onDismissStatus = imViewModel::dismissStatusMessage,
+                            onDismissError = imViewModel::dismissErrorMessage,
+                        )
+                    } else {
+                        ImScreen(
+                            state = imState,
+                            onSelectTab = imViewModel::selectTab,
+                            onSelectFilter = imViewModel::selectFilter,
+                            onRefresh = imViewModel::refreshAll,
+                            onOpenConversation = imViewModel::openConversation,
+                            onSearchQueryChange = imViewModel::onSearchQueryChange,
+                            onSubmitSearch = imViewModel::searchUsers,
+                            onClearSearch = imViewModel::clearSearch,
+                            onToggleStrangerDm = imViewModel::toggleAllowStrangerDm,
+                            onToggleStrangerGroupInvite = imViewModel::toggleAllowStrangerGroupInvite,
+                            onSendFriendRequest = { uid, uname, note ->
+                                imViewModel.sendFriendRequest(uid, uname, note)
+                            },
+                            onAcceptFriendRequest = imViewModel::acceptFriendRequest,
+                            onRejectFriendRequest = imViewModel::rejectFriendRequest,
+                            onDeleteFriend = imViewModel::deleteFriend,
+                            onOpenDm = { uid, uname -> imViewModel.openDm(uid, uname) },
+                            onCreateGroup = { name, ids, names, onOk ->
+                                imViewModel.createGroup(name, ids, names, onOk)
+                            },
+                            onClearGroupActionError = imViewModel::clearGroupActionError,
+                            onDismissPrivacyBlock = imViewModel::dismissPrivacyBlockPrompt,
+                            onDismissStatusMessage = imViewModel::dismissStatusMessage,
+                            onDismissErrorMessage = imViewModel::dismissErrorMessage,
+                        )
+                    }
+                }
+
                 TabDestination.Progress -> ProgressScreen()
                 TabDestination.Graph -> GraphScreen()
                 TabDestination.Quiz -> QuizScreen()
@@ -307,6 +472,9 @@ private fun AppScaffoldContent(
                     userName = userName,
                     libraryState = libraryState,
                     onSelectLibrary = onSelectLibrary,
+                    onOpenLibraryGroup = onOpenLibraryGroup,
+                    collabGroupError = meCollabGroupError,
+                    onDismissCollabGroupError = onDismissMeCollabGroupError,
                     onRefreshLibraries = onRefreshLibraries,
                     onLogout = onLogout,
                 )
@@ -314,17 +482,15 @@ private fun AppScaffoldContent(
         }
 
         if (showBottomBar) {
-            AppBottomBar(current = current, onSelect = onSelectTab)
+            AppBottomBar(
+                current = current,
+                onSelect = onSelectTab,
+                imBadgeCount = imState.totalBadgeCount,
+            )
         }
     }
 }
 
-/**
- * 给 ViewModel 传构造参数的通用工厂。
- *
- * `ViewModelProvider.Factory` 是官方唯一途径 —— ViewModel 由框架实例化，
- * 没有无参构造就只能走工厂。
- */
 private fun chatViewModelFactory(
     container: AppContainer,
     userName: String,
