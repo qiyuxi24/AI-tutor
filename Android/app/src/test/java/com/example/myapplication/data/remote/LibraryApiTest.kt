@@ -243,6 +243,45 @@ class LibraryApiTest {
     }
 
     @Test
+    fun `单字符选项正文在规范与历史倒置两种结构下均保持键在前值在后`() {
+        val json = """
+            {
+              "sample_quizzes": [
+                {
+                  "id": 601,
+                  "type": "single",
+                  "question": "重要极限 lim(x->0) sin(x)/x 等于？",
+                  "options": [
+                    {"value": "A", "label": "0"},
+                    {"value": "B", "label": "1"},
+                    {"value": "C", "label": "e"},
+                    {"value": "D", "label": "不存在"}
+                  ]
+                },
+                {
+                  "id": 602,
+                  "type": "single",
+                  "question": "历史倒置单字符选项兼容",
+                  "options": [
+                    {"label": "A", "value": "0"},
+                    {"label": "C", "value": "e"}
+                  ]
+                }
+              ]
+            }
+        """.trimIndent()
+        val detail = gson.fromJson(json, PlazaDetailResponseDto::class.java)
+        assertEquals(
+            listOf("A. 0", "B. 1", "C. e", "D. 不存在"),
+            detail.sampleQuizzesOrEmpty()[0].optionLabelsOrEmpty(),
+        )
+        assertEquals(
+            listOf("A. 0", "C. e"),
+            detail.sampleQuizzesOrEmpty()[1].optionLabelsOrEmpty(),
+        )
+    }
+
+    @Test
     fun `反序列化 Fork 响应并验证缺失列表字段不触发空指针`() {
         val forkJson = """
             {

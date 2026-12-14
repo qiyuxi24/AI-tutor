@@ -143,7 +143,12 @@ data class PlazaPreviewQuizDto(
             if (label == value) return label
             if (hasLeadingOptionKey(label, value)) return label
             if (hasLeadingOptionKey(value, label)) return value
-            return if (value.length <= 3 && label.length > value.length) {
+            val valueIsUpperKey = value.length == 1 && value[0] in 'A'..'Z'
+            val labelIsUpperKey = label.length == 1 && label[0] in 'A'..'Z'
+            val valueIsKey =
+                (valueIsUpperKey && !labelIsUpperKey) ||
+                    (value.length <= 3 && label.length > value.length && !labelIsUpperKey)
+            return if (valueIsKey) {
                 "$value. $label"
             } else {
                 "$label. $value"
@@ -153,7 +158,11 @@ data class PlazaPreviewQuizDto(
     }
 
     private fun hasLeadingOptionKey(content: String, key: String): Boolean =
-        content.startsWith("$key.") || content.startsWith("$key、") || content.startsWith("$key ")
+        content.startsWith("$key.") ||
+            content.startsWith("$key、") ||
+            content.startsWith("$key ") ||
+            content.startsWith("$key)") ||
+            content.startsWith("$key）")
 
     private fun JsonObject.stringOrNull(key: String): String? =
         get(key)?.takeIf { it.isJsonPrimitive }?.asString?.trim()?.takeIf { it.isNotBlank() }

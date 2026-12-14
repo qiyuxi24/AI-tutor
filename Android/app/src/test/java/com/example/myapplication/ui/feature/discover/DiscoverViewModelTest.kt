@@ -328,13 +328,65 @@ class DiscoverViewModelTest {
         assertEquals("idem-key-1", api.forkCalls[0].second)
         assertEquals("idem-key-1", api.forkCalls[1].second)
 
-        // 成功后写入 LibraryRepository、更新广场卡片已 Fork 标记、不静默抢切当前库
+        // 成功后写入 LibraryRepository、更新广场卡片已 Fork 标记并乐观递增 forkCount（3 -> 4）、不静默抢切当前库
         assertFalse(vm.uiState.value.isForking)
         assertNull(vm.uiState.value.forkError)
         assertEquals("lib_copy_1", vm.uiState.value.forkedResultLibraryId)
         assertEquals("lib_copy_1", vm.uiState.value.items.first().alreadyForkedLibraryId)
+        assertEquals(4, vm.uiState.value.items.first().forkCount)
+        assertEquals(4, vm.uiState.value.detail?.library?.forkCount)
         assertTrue(repo.state.value.libraries.any { it.id == "lib_copy_1" })
         assertEquals("Fork 后不应静默切走当前激活库", activeBefore, repo.currentLibraryId)
+    }
+
+    @Test
+    fun `重复 Fork 与所有者自 Fork 均不重复乐观递增 forkCount`() {
+        val api = FakeLibraryApi()
+        val alreadyForkedLib = sampleLib("lib_p_dup", "已 Fork 过的公开库", myRole = "public_viewer")
+            .copy(alreadyForkedLibraryId = "lib_old_copy")
+        val ownPublicLib = sampleLib("lib_p_own", "我的公开库", myRole = "owner")
+            .copy(visibility = "public")
+        api.plazaResponder = { call ->
+            ApiResult.Success(
+                PlazaListResponseDto(
+                    items = listOf(alreadyForkedLib, ownPublicLib),
+                    pagination = PaginationDto(page = call.page, pageSize = 20, totalItems = 2, totalPages = 1),
+                ),
+            )
+        }
+        api.detailResponder = { id ->
+            val target = if (id == "lib_p_dup") alreadyForkedLib else ownPublicLib
+            ApiResult.Success(
+                PlazaDetailResponseDto(
+                    library = target,
+                    graph = PlazaPreviewGraphDto(nodes = listOf(PlazaPreviewNodeDto("n1", "节点1"))),
+                    alreadyForkedLibraryId = target.alreadyForkedLibraryId,
+                ),
+            )
+        }
+        api.forkResponder = { targetId, _ ->
+            ApiResult.Success(
+                ForkLibraryResponseDto(
+                    library = sampleLib("lib_copy_$targetId", "副本", myRole = "owner", forkedFrom = targetId),
+                    stats = ForkStatsDto(nodesCopied = 1),
+                ),
+            )
+        }
+
+        val repo = LibraryRepository(api, InMemoryLibraryPrefs())
+        val vm = DiscoverViewModel(api, repo, scopeOverride = testScope())
+
+        // 1) 已 Fork 过的公开库再次 Fork：forkCount 保持 3 不变
+        vm.openDetail("lib_p_dup")
+        vm.forkCurrentDetail()
+        assertEquals(3, vm.uiState.value.items.first { it.id == "lib_p_dup" }.forkCount)
+        assertEquals(3, vm.uiState.value.detail?.library?.forkCount)
+
+        // 2) 所有者 Fork 自己的公开库（myRole=owner）：与后端 src_uid != dst_uid 一致，forkCount 保持 3 不变
+        vm.openDetail("lib_p_own")
+        vm.forkCurrentDetail()
+        assertEquals(3, vm.uiState.value.items.first { it.id == "lib_p_own" }.forkCount)
+        assertEquals(3, vm.uiState.value.detail?.library?.forkCount)
     }
 
     @Test

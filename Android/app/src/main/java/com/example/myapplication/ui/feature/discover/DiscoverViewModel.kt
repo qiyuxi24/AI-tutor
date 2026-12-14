@@ -208,7 +208,12 @@ class DiscoverViewModel(
                         val viewingSame = cur.detailTargetId == targetId
                         val updatedItems = cur.items.map { item ->
                             if (item.id == targetId) {
-                                item.copy(alreadyForkedLibraryId = forked.id)
+                                // 与后端 library_fork.py 一致：仅非所有者首次 Fork 才递增 forkCount
+                                val shouldIncrementFork = !item.isOwned && item.alreadyForkedLibraryId.isNullOrBlank()
+                                item.copy(
+                                    alreadyForkedLibraryId = forked.id,
+                                    forkCount = if (shouldIncrementFork) item.forkCount + 1 else item.forkCount,
+                                )
                             } else {
                                 item
                             }
@@ -216,8 +221,19 @@ class DiscoverViewModel(
                         val updatedDetail = if (viewingSame) {
                             cur.detail?.let { d ->
                                 if (d.library?.id == targetId) {
+                                    val shouldIncrementFork =
+                                        !d.library.isOwned &&
+                                            d.alreadyForkedLibraryId.isNullOrBlank() &&
+                                            d.library.alreadyForkedLibraryId.isNullOrBlank()
                                     d.copy(
-                                        library = d.library.copy(alreadyForkedLibraryId = forked.id),
+                                        library = d.library.copy(
+                                            alreadyForkedLibraryId = forked.id,
+                                            forkCount = if (shouldIncrementFork) {
+                                                d.library.forkCount + 1
+                                            } else {
+                                                d.library.forkCount
+                                            },
+                                        ),
                                         alreadyForkedLibraryId = forked.id,
                                     )
                                 } else {

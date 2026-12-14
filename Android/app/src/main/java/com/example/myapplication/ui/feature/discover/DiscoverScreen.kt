@@ -536,14 +536,14 @@ private fun PlazaLibraryCard(
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
+            verticalAlignment = Alignment.Top,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             Text(
                 text = library.name.ifBlank { "未命名知识库" },
                 style = MaterialTheme.typography.titleMedium,
                 color = colors.textPrimary,
-                maxLines = 1,
+                maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f),
             )
@@ -564,28 +564,6 @@ private fun PlazaLibraryCard(
                     )
                 }
             }
-            if (alreadyForked) {
-                Row(
-                    modifier = Modifier
-                        .clip(AppShapes.extraSmall)
-                        .background(colors.success.copy(alpha = 0.12f))
-                        .padding(horizontal = 7.dp, vertical = 3.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(3.dp),
-                ) {
-                    Icon(
-                        imageVector = Icons.Outlined.CheckCircle,
-                        contentDescription = null,
-                        tint = colors.success,
-                        modifier = Modifier.size(12.dp),
-                    )
-                    Text(
-                        text = "已 Fork",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = colors.success,
-                    )
-                }
-            }
         }
 
         if (description.isNotBlank()) {
@@ -598,29 +576,55 @@ private fun PlazaLibraryCard(
             )
         }
 
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            if (owner.isNotBlank()) {
-                Text(
-                    text = "@$owner",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = colors.textHint,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
+        val originLabel = if (library.isForked) {
+            library.forkedFromNameOrEmpty().ifBlank { library.forkedFromOwnerOrEmpty() }
+        } else {
+            ""
+        }
+        val authorLine = buildString {
+            if (owner.isNotBlank()) append("@$owner")
+            if (originLabel.isNotBlank()) {
+                if (isNotEmpty()) append(" · ")
+                append("派生自 $originLabel")
             }
-            if (library.isForked) {
-                val originLabel = library.forkedFromNameOrEmpty().ifBlank { library.forkedFromOwnerOrEmpty() }
-                if (originLabel.isNotBlank()) {
+        }
+        if (authorLine.isNotBlank() || alreadyForked) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                if (authorLine.isNotBlank()) {
                     Text(
-                        text = "· 派生自 $originLabel",
+                        text = authorLine,
                         style = MaterialTheme.typography.bodyMedium,
                         color = colors.textHint,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
                     )
+                }
+                if (alreadyForked) {
+                    Row(
+                        modifier = Modifier
+                            .clip(AppShapes.extraSmall)
+                            .background(colors.success.copy(alpha = 0.12f))
+                            .padding(horizontal = 7.dp, vertical = 3.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(3.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.CheckCircle,
+                            contentDescription = null,
+                            tint = colors.success,
+                            modifier = Modifier.size(12.dp),
+                        )
+                        Text(
+                            text = "已 Fork",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = colors.success,
+                        )
+                    }
                 }
             }
         }
