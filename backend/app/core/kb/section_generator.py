@@ -887,20 +887,34 @@ _INFLIGHT: set[tuple[int, str]] = set()
 
 
 async def _run_regeneration(user_id: int, node_id: str, *, replace: bool,
-                            append: bool, instruction: str) -> dict:
+                            append: bool, instruction: str, force: bool = False,
+                            library_id: str | None = None,
+                            actor_id: int | None = None) -> dict:
     """后台任务体：自建 KnowledgeGraph（不跨协程共享实例），**无论成败**都推 graph_updated。
 
     推事件的理由：前端只认这条通知刷新图谱/详情 —— 失败也推一次，学生那点开看到的就是
     "内容没变"（而不是界面永远停在旧数据上以为改成功了）。
+
+    ⚠️ `library_id` 必须由调用方透传（2026-12-14）：`KnowledgeGraph` 设了库作用域时
+    `get_node` 会带 `AND library_id = ?`。这里若自建一个不带库的实例，有库用户的节点
+    会"查不到" —— 表现为入队成功、后台静默失败，前端只看到一次没变化的 graph_updated。
     """
-    from app.core.event_bus import GRAPH_UPDATED, notify
+    from app.core.event_bus import GRAPH_UPDATED
     from app.core.knowledge_graph import KnowledgeGraph
 
-    kg = KnowledgeGraph(user_id=user_id)
+    kg = KnowledgeGraph(user_id=user_id, library_id=library_id)
     try:
         result = await SectionGenerator(user_id).generate(
-            kg, node_id, replace=replace, append=append, instruction=instruction)
+            kg, node_id, replace=replace, append=append, instruction=instruction,
+            force=force)
         logger.info(f"后台小节重写（{node_id}）：{result.get('message', '')}")
+        # 与端点同口径：阶段①回写 nodes.summary 会让地图标签变新鲜，故成功收口时递增版本
+        # 并署上"谁触发的"。失败/跳过不动版本 —— 版本号是乐观锁的依据，不能白涨。
+        if result.get("status") == "ok" and (result.get("created") or result.get("failed")):
+            try:
+                kg.bump_node_version(node_id, actor_id=actor_id)
+            except Exception as e:  # noqa: BLE001 —— 版本号是增强项，不毁重写结果
+                logger.warning(f"小节重写后递增节点版本失败（已忽略）：{e}")
         # P0-1 改正文即重索引：小节正文已在小节 MD 里，立刻让按需检索看到新内容
         try:
             from app.core.rag.node_indexer import flush
@@ -914,16 +928,43 @@ async def _run_regeneration(user_id: int, node_id: str, *, replace: bool,
     finally:
         kg.close()
         _INFLIGHT.discard((user_id, node_id))
-        notify(user_id, GRAPH_UPDATED, {"node_id": node_id})
+        # 有库作用域时只推给该库成员（别污染其他库的订阅者）；无库路径保兼容广播。
+        if library_id:
+            try:
+                from app.core.library_collab import notify_library_members
+                # persist 用默认 True：这是 30~120s 的后台任务，用户很可能已经关页/断网。
+                # 只推不落库 = 他回来时永远看不到"生成完了"，界面停在"生成中"。
+                # （对比 `_notify_graph_updated` 的 persist=False：那些端点请求内就返回，
+                #   前端当场刷新，不需要补拉 —— 后台任务不能照抄这个口径。）
+                notify_library_members(
+                    library_id, GRAPH_UPDATED, {"node_id": node_id, "library_id": library_id},
+                )
+            except Exception as e:  # noqa: BLE001 —— 通知是增强项，不毁重写结果
+                logger.warning(f"小节重写后定向通知失败（已忽略）：{e}")
+        else:
+            from app.core.event_bus import notify
+            notify(user_id, GRAPH_UPDATED, {"node_id": node_id})
 
 
 def start_background_regeneration(user_id: int, node_id: str, *, replace: bool = False,
-                                  append: bool = False, instruction: str = "") -> bool:
+                                  append: bool = False, instruction: str = "",
+                                  force: bool = False,
+                                  library_id: str | None = None,
+                                  actor_id: int | None = None) -> bool:
     """起一个后台小节重写任务；同节点已在跑 → False（不重复触发）。
 
     为什么放后台（而不是让工具同步等）：一次重写 = 1 次规划 + N 次成文调用（实测 30~120s），
     同步会顶穿单工具 60s 超时、吃掉 180s run 墙钟；更糟的是中途被掐会留下"旧小节已清、
     新小节没写完"的半成品节点。
+
+    两个调用方（2026-11-20）：
+      · Agent 工具 `update_node_sections`（replace/append + instruction）；
+      · `POST /knowledge/node/{id}/sections/generate`（force：已有 manifest 也重新规划）。
+        **该端点原先在请求内 await**，客户端断连（刷新/关页）就会取消 —— 与建图
+        同一条教训（TODO §2 P0），故一并收到这里。
+
+    `library_id` / `actor_id` 由调用方透传（2026-12-14）：后台任务要凭 library_id 重建
+    同一个 KG 作用域，否则有库用户的节点在任务体里查不到。
     """
     key = (user_id, node_id)
     if key in _INFLIGHT:
@@ -931,5 +972,6 @@ def start_background_regeneration(user_id: int, node_id: str, *, replace: bool =
     _INFLIGHT.add(key)
     # runtime.spawn 保强引用：任务被 GC 掉 mid-run → finally 不执行 → `_INFLIGHT` 永不释放
     runtime.spawn(_run_regeneration(
-        user_id, node_id, replace=replace, append=append, instruction=instruction))
+        user_id, node_id, replace=replace, append=append, instruction=instruction,
+        force=force, library_id=library_id, actor_id=actor_id))
     return True

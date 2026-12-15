@@ -533,8 +533,18 @@ def test_review_fixes_multi_tab_tokens_owner_tabs_empty_lib_sections_generate_an
     assert after_bad["version"] == v_before
     assert after_bad["name"] == "洛必达法则"
 
-    # 5. POST /sections/generate 成功后 version 精确 +1 且 updated_by == actor_id (张三=2)
+    # 5. POST /sections/generate 后台化后（2026-11-20）：端点只入队，version +1 /
+    #    updated_by 由**后台任务**在 finally 前完成 —— 所以这里直接驱动端点协程 + 等后台任务。
+    #    为什么不用 TestClient 打这个端点：`runtime.spawn` 起在请求所在的事件循环上，
+    #    TestClient 每请求一个 portal，响应返回后 loop 就拆了 → 后台任务会被取消，
+    #    测到的就不是"生成成功"这条路径（该端点的 HTTP 契约由 test_api_node_sections 覆盖）。
+    import asyncio
+
+    from app.api.v1.knowledge import GenerateSectionsRequest, generate_node_sections
+    from app.core import runtime
     from app.core.kb import section_generator as sg_mod
+    from app.core.knowledge_graph import KnowledgeGraph as _RealKG
+    from app.core.library_access import LibraryContext
 
     async def _fake_plan(self, *args, **kwargs):
         return {
@@ -551,13 +561,27 @@ def test_review_fixes_multi_tab_tokens_owner_tabs_empty_lib_sections_generate_an
     monkeypatch.setattr(sg_mod.SectionGenerator, "_plan_sections", _fake_plan)
     monkeypatch.setattr(sg_mod.SectionGenerator, "_write_section", _fake_write)
 
-    r_gen = client.post(
-        "/api/v1/knowledge/node/n_shared/sections/generate",
-        headers=_hdr(2, s["lib_a"]),
-        json={"force": True},
+    # 后台任务体自建 KnowledgeGraph：必须落到本用例的临时库目录（默认 data_dir 是真库）。
+    monkeypatch.setattr(
+        "app.core.knowledge_graph.KnowledgeGraph",
+        lambda user_id=None, **kw: _RealKG(
+            user_id=user_id, data_dir=lock_env["kg_dir"],
+            **{k: v for k, v in kw.items() if k == "library_id"}),
     )
-    assert r_gen.status_code == 200, r_gen.text
-    assert len(r_gen.json()["created"]) == 2
+
+    ctx_zhangsan = LibraryContext(
+        library_id=s["lib_a"], owner_id=1, actor_id=2, role="editor", library=None)
+
+    async def _generate_and_drain():
+        out = await generate_node_sections(
+            "n_shared", GenerateSectionsRequest(force=True), ctx_zhangsan)
+        assert out == {"status": "accepted", "node_id": "n_shared", "force": True}, out
+        while runtime.pending_bg_tasks():
+            await asyncio.sleep(0.01)
+
+    asyncio.run(_generate_and_drain())
+    assert (1, "n_shared") not in sg_mod._INFLIGHT, "后台任务结束后必须释放去重位"
+
     after_gen = client.get("/api/v1/knowledge/node/n_shared", headers=_hdr(1, s["lib_a"])).json()
     assert after_gen["version"] == v_before + 1
     assert after_gen["updated_by"] == 2

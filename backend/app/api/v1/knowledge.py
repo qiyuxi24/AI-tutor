@@ -16,7 +16,7 @@ API 层只负责：参数校验、HTTP 状态控制、调用 KnowledgeGraph 方�
   POST   /knowledge/graph/fill               - 断点续填（补齐待填充骨架节点的正文）
   GET    /knowledge/node/{node_id}           - 获取节点详情（含小节元数据，无正文）
   GET    /knowledge/node/{node_id}/section/{section_id}       - 读取单个小节正文
-  POST   /knowledge/node/{node_id}/sections/generate          - 触发节点小节化生成管线
+  POST   /knowledge/node/{node_id}/sections/generate          - 触发节点小节化生成管线（后台）
   POST   /knowledge/node/{node_id}/section/{section_id}/quiz  - 针对某小节出题（后台）
   PUT    /knowledge/node/{node_id}/section/{section_id}/learn - 标记小节学习状态（已懂/不懂/已读/通过）
   DELETE /knowledge/node/{node_id}/section/{section_id}       - 删除单个小节
@@ -934,7 +934,24 @@ async def update_node_section(node_id: str, section_id: str,
 async def generate_node_sections(node_id: str,
                                  req: GenerateSectionsRequest | None = Body(default=None),
                                  user_id: LibraryContext = Depends(require_library_access("write"))):
-    """触发节点**小节化生成管线**（阶段①规划 + 阶段②逐节成文，见设计 §6）。"""
+    """触发节点**小节化生成管线**（阶段①规划 + 阶段②逐节成文，见设计 §6）。
+
+    请求体可选：`{"force": true}` 覆盖已生成的小节重新生成；缺省 / 空体 = false。
+    生成是节点建成后的**第二跳深化**，独立于建图管线（§6.3）；单节失败只标 `failed`，
+    不拖垮整批。
+
+    ⚠ **入队即返回，生成在后台跑**（2026-11-20 修，与建图同一条纪律）：一次生成 = 1 次规划
+    + N 次成文调用（实测 30~120s），原先在请求内 `await` —— 客户端一断连（刷新 / 关页 /
+    切网络）FastAPI 就取消 handler 协程，**生成真的停在半路**（TODO §2 P0 的最后一条）。
+    现在改用 `section_generator.start_background_regeneration`（`runtime.spawn` 保强引用 +
+    per-(user,node) 去重 + `finally` 里 `notify`），响应只表示"已入队"。
+
+    返回：`{"status": "accepted", "node_id", "force"}`；节点不存在 → 404（不起后台任务）；
+    该节点已在生成中 → 409（同一去重位，**不重复触发**）。
+
+    结果一律看 `graph_updated` 通知（`finally` 里必发，成功/失败/中断都发）：
+    在线端立刻刷新详情与图谱，离线端下次连上经 `/knowledge/notices/pending` 补拉。
+    """
     ctx = unwrap_library_ctx(user_id)
     kg = _open_kg(ctx)
     try:
@@ -949,16 +966,19 @@ async def generate_node_sections(node_id: str,
             )
         except NodeLockedError as e:
             _raise_node_locked(e)
-        from app.core.kb.section_generator import SectionGenerator  # 延迟导入：避免拖慢 API 启动
-        result = await SectionGenerator(ctx.owner_id).generate(
-            kg, node_id, force=bool(req.force) if req else False)
-        if result.get("status") == "ok" and (result.get("created") or result.get("failed")):
-            if hasattr(kg, "bump_node_version"):
-                kg.bump_node_version(node_id, actor_id=ctx.actor_id)
-            _notify_graph_updated(ctx, {"node_id": node_id})
-        return result
     finally:
         kg.close()
+
+    # 延迟导入：避免拖慢 API 启动（与原先同一考量）
+    from app.core.kb.section_generator import start_background_regeneration
+    force = bool(req.force) if req else False
+    # 归属者 / 库作用域 / 署名都取自 ctx：后台任务要凭 library_id 重建同一个 KG 作用域，
+    # 否则有库的用户会"入队成功、后台找不到节点"。actor 用于完成后写 updated_by。
+    if not start_background_regeneration(
+            ctx.owner_id, node_id, force=force,
+            library_id=ctx.library_id, actor_id=ctx.actor_id):
+        raise HTTPException(status_code=409, detail="该知识点的小节正在生成中，请稍后再试")
+    return {"status": "accepted", "node_id": node_id, "force": force}
 
 
 @router.get("/knowledge/source/{doc_id}/nodes")

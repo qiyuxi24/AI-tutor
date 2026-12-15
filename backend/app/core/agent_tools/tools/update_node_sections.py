@@ -71,7 +71,10 @@ async def handler(args, kg) -> str:
     started = start_background_regeneration(
         kg.user_id, node_id,
         replace=(mode == "replace"), append=(mode == "append"),
-        instruction=str(args.get("feedback") or "").strip())
+        instruction=str(args.get("feedback") or "").strip(),
+        # 库作用域必须跟着传：后台任务会自建 KnowledgeGraph，少了 library_id 就
+        # 查不到本库节点（入队成功、后台静默失败）。
+        library_id=getattr(kg, "library_id", None))
     if not started:
         return "这个知识点已经在重写中（约 1~2 分钟），不要重复触发。"
 

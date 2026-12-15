@@ -11,10 +11,11 @@ from app.core.agent_tools.tools import update_node_sections as tool
 
 
 class FakeKG:
-    """只实现 handler 用到的两个成员（鸭子类型）。"""
+    """只实现 handler 用到的成员（鸭子类型）。"""
 
-    def __init__(self, user_id=7, nodes=()):
+    def __init__(self, user_id=7, nodes=(), library_id=None):
         self.user_id = user_id
+        self.library_id = library_id
         self._nodes = set(nodes)
 
     def get_node(self, node_id):
@@ -50,17 +51,22 @@ def test_unknown_node_rejected_without_starting(monkeypatch):
 
 
 def test_replace_passes_feedback_and_returns_immediately(monkeypatch):
-    """replace + feedback 透传；返回文案必须叫模型**别等**"""
+    """replace + feedback + 库作用域透传；返回文案必须叫模型**别等**
+
+    `library_id` 必须跟着传（2026-12-14）：后台任务自建 `KnowledgeGraph`，
+    少了库作用域就会"入队成功、后台查不到节点"。
+    """
     started = []
     monkeypatch.setattr(tool, "start_background_regeneration",
                         lambda uid, nid, **kw: started.append((uid, nid, kw)) or True)
 
     out = _run(tool.handler(
         {"node_id": "bt", "mode": "replace", "feedback": "太浅了，多给例题"},
-        FakeKG(user_id=7, nodes=["bt"])))
+        FakeKG(user_id=7, nodes=["bt"], library_id="lib_x")))
 
     assert started == [(7, "bt", {"replace": True, "append": False,
-                                  "instruction": "太浅了，多给例题"})]
+                                  "instruction": "太浅了，多给例题",
+                                  "library_id": "lib_x"})]
     assert "已开始后台重写" in out and "不要等待" in out
 
 
@@ -71,7 +77,8 @@ def test_append_mode_maps_to_append_flag(monkeypatch):
 
     _run(tool.handler({"node_id": "bt", "mode": "append"}, FakeKG(nodes=["bt"])))
 
-    assert started == [{"replace": False, "append": True, "instruction": ""}]
+    assert started == [{"replace": False, "append": True, "instruction": "",
+                        "library_id": None}]
 
 
 def test_duplicate_trigger_reported(monkeypatch):

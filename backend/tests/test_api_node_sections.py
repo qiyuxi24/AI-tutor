@@ -8,8 +8,9 @@
   manifest）→ `has_sections=false`、`sections=[]`，`content` 仍返回单文件全文；
 - `GET  /knowledge/node/{id}/section/{sid}`  单节正文 `{id,title,kind,status,content}`；
   节点或小节不存在 → 404；
-- `POST /knowledge/node/{id}/sections/generate`  直接透传 `SectionGenerator.generate`
-  的返回 dict；缺省/空体 `force=false`；节点不存在 → 404；
+- `POST /knowledge/node/{id}/sections/generate`  **入队即返回**（2026-11-20 后台化，与建图
+  同一纪律）：`{"status":"accepted","node_id","force"}`；缺省/空体 `force=false`；
+  节点不存在 → 404（不起后台任务）；同节点已在生成中 → 409；
 - `POST /knowledge/node/{id}/section/{sid}/quiz`  按小节出题：起后台任务并带 `section_id`；
   节点/小节不存在 → 404；已在出题 → 409；
 - `GET  /knowledge/source/{doc_id}/nodes`  资料→节点反查（图谱高亮数据源）：`subjects`
@@ -118,23 +119,20 @@ class _FakeKG:
 
 @pytest.fixture
 def gen_calls(monkeypatch):
-    """把 `app.core.kb.section_generator` 注入为假模块，记录 generate 调用参数。"""
+    """把 `app.core.kb.section_generator.start_background_regeneration` 打桩，记录入队参数。
+
+    2026-11-20 起端点**不再请求内 await**（改为 `runtime.spawn` 后台跑，与建图同一纪律：
+    断连不取消、结果走 `graph_updated`）。管线本身由 `test_section_background_regen.py`
+    驱动后台协程覆盖。
+    """
     calls: dict = {}
     mod = types.ModuleType("app.core.kb.section_generator")
 
-    class _FakeSectionGenerator:
-        def __init__(self, user_id):
-            self.user_id = user_id
+    def _start(user_id, node_id, *, force=False, **kw):
+        calls.update(user_id=user_id, node_id=node_id, force=force)
+        return calls.pop("_started", True)
 
-        async def generate(self, kg, node_id, *, force=False):
-            calls.update(user_id=self.user_id, node_id=node_id, force=force)
-            # 形状对齐真实 generate：created/failed 是**列表**（见 section_generator.py）
-            return {"status": "ok",
-                    "created": [{"id": "s01", "title": "定义", "kind": "definition"}],
-                    "failed": [{"title": "例题", "error": "截断"}],
-                    "message": "done"}
-
-    mod.SectionGenerator = _FakeSectionGenerator
+    mod.start_background_regeneration = _start
     monkeypatch.setitem(sys.modules, "app.core.kb.section_generator", mod)
     return calls
 
@@ -261,16 +259,12 @@ def test_get_section_missing_node_404(api):
 
 # ── POST 生成管线 ───────────────────────────────────────────
 
-def test_generate_passthrough_default_force_false(api, gen_calls):
+def test_generate_accepts_and_returns_immediately(api, gen_calls):
+    """端点只入队：返回 accepted + force，**不再等管线跑完**（断连不会取消生成）。"""
     r = api["client"].post("/api/v1/knowledge/node/new_node/sections/generate")
 
     assert r.status_code == 200
-    assert r.json() == {
-        "status": "ok",
-        "created": [{"id": "s01", "title": "定义", "kind": "definition"}],
-        "failed": [{"title": "例题", "error": "截断"}],
-        "message": "done",
-    }
+    assert r.json() == {"status": "accepted", "node_id": "new_node", "force": False}
     assert gen_calls == {"user_id": USER_ID, "node_id": "new_node", "force": False}
 
 
@@ -279,7 +273,18 @@ def test_generate_force_true(api, gen_calls):
                            json={"force": True})
 
     assert r.status_code == 200
+    assert r.json()["force"] is True
     assert gen_calls["force"] is True
+
+
+def test_generate_conflict_when_already_running(api, gen_calls):
+    """同节点已在生成中 → 409（复用 `_INFLIGHT` 去重位，不重复触发）"""
+    gen_calls["_started"] = False
+
+    r = api["client"].post("/api/v1/knowledge/node/new_node/sections/generate")
+
+    assert r.status_code == 409
+    assert "正在生成中" in r.json()["detail"]
 
 
 def test_generate_missing_node_404(api, gen_calls):
