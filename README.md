@@ -356,7 +356,8 @@ AI-tutor/
 | 模块职责、工具接入与架构契约 | 各包目录下的 `README.md` |
 | API 参数与响应 | 启动后访问 [FastAPI /docs](http://localhost:8000/docs)（默认关闭，需在 `.env` 设 `API_DOCS_ENABLED=true`） |
 | Agent 设计 | [Agent Loop 重构设计](docs/AgentLoop/AgentLoop_重构设计讨论.md) |
-| 知识库与出题 | [RAG 检索与评测](docs/RAG/RAG_图谱混合检索与真实嵌入评测_报告.md) · [出题设计](docs/教学模块/QUIZ_出题逻辑调研.md) |
+| 知识库与出题 | [RAG 检索与评测](docs/RAG/RAG_图谱混合检索与真实嵌入评测_报告.md) · [出题设计](docs/教学模块/QUIZ_出题重构_调研与改进思路.md) |
+| 完整文档索引 | [docs/README.md](docs/README.md)（按主题分类 + 每个主题的唯一权威） |
 | 联网工具 | [MCP 网页搜索方案](docs/RAG/MCP_网页搜索工具_调研与实施方案.md) |
 | 部署与运营 | [Docker 指南](docs/运维部署/Docker_学习路径与工程化部署.md) · [运维指南](docs/运维部署/运维_生产上线与日常运营指南.md) |
 | Git 协作与双语文档 | [Git 工作流](docs/归档/工程实践/Git_多人协作_工作流调研与学习路径.md) · [README 规范](docs/工程实践/README_编写规范.md) |

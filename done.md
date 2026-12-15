@@ -450,3 +450,20 @@
 **仍未做**：真实 `/quiz/generate` 端到端（要真调 LLM 落库）、`quiz_batches` 表、P2 质量闸门（单选答案位置分布 / 多选全对 / 选项数一致）、plan 模式 preview 的 `reason` 文案仍是题量预算口径。
 
 **订正一处过时记录**：本文 §11「未做（明确记录）」曾写"`get_current_user` 不校验 `users.status`（禁用账号旧 token 仍可用至过期）"—— **2026-11-16 已修**（提交 `4f5c56c`，`core/auth.py::_ensure_user_active`：token 的 uid 必须真实存在于 `users` 且未 `disabled`，否则 401 `[E-AUTH-003]`；`status` 为 NULL/空串的老库行按正常处理）。该条已不再是欠账。
+
+### 14.6 长同步端点收口第二处：`sections/generate` 后台化（2026-11-20）
+
+> TODO §2 P0 的最后一条。建图那条 2026-11-15 已闭环，这条一直留着"断连即取消"。
+
+**改前**（`api/v1/knowledge.py:526-553`）：端点在请求内 `await SectionGenerator(user_id).generate(...)`，成功才 `broadcast(GRAPH_UPDATED)`。一次生成 = 1 次规划 + N 次成文（实测 30~120s），而 axios 与 Vite 代理 timeout 300s、客户端刷新/关页更会直接断连 → FastAPI 取消 handler 协程，**生成真的停在半路**（与建图 TODO §11.3 实测同一机理，不是"显示丢了"）。另有两处缺口：无 `notify`（离线端收不到）、**无任何去重闸门**（连点两次会并发跑两条管线，`replace` 模式下后者清掉前者刚写的小节）。
+
+**改后**：端点只做两件事 —— 校验节点存在（404）、入队；生成交给
+`kb/section_generator.start_background_regeneration`。**刻意复用它而不是新写一个**：它就是 Agent 工具 `update_node_sections` 的后台入口，已具备三件套 —— `runtime.spawn` 保强引用（防 GC 导致 `finally` 不执行）、per-(user,node) `_INFLIGHT` 去重、`finally` 里 `notify(GRAPH_UPDATED, {"node_id": ...})`（`_run_regeneration` 内自带 RAG `flush`）。本次只加了一个 `force` 参数（端点的"覆盖已生成小节再生成"语义），工具侧默认 `False` 不受影响。
+
+- 响应：`{"status": "accepted", "node_id", "force"}`（原为透传 `{"status","created","failed","message"}`）。
+- 新增闸门：同节点已在生成中 → **409**「该知识点的小节正在生成中，请稍后再试」。
+- 结果一律看 `graph_updated` 通知：成功 / 失败 / 中断都发（`_run_regeneration` 的 `finally`），在线端刷新详情，离线端经 `/knowledge/notices/pending` 补拉。
+- **前端零改动**：该端点当前无前端调用方（用户侧按钮 2026-09-27 已下线，唯一入口是 Agent 工具）。
+
+**验收**：后端 **2377 passed + 1 skipped / 7 deselected**（232.76s；+7 例 = 新增 `tests/test_section_background_regen.py` 7 例——成功/异常/取消都发通知且都放锁、`force` 透传、去重位、`runtime.spawn` 强引用；`tests/test_api_node_sections.py` 端点契约从"透传 generate 返回"改为"入队即返回 + 409 + 404 不起任务"）。前端未跑（零改动）。
+

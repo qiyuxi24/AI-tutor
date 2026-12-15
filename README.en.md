@@ -362,7 +362,8 @@ Use `--embed api` for real embeddings. See [smoke_chat_quiz.py](backend/scripts/
 | Module responsibilities, tool integration, and architecture contracts | Each package's `README.md` |
 | API parameters and responses | [FastAPI /docs](http://localhost:8000/docs) after starting the backend (disabled by default; set `API_DOCS_ENABLED=true` in `.env`) |
 | Agent design | [Agent Loop design](docs/AgentLoop/AgentLoop_重构设计讨论.md) |
-| Knowledge base and quizzes | [RAG retrieval and evaluation](docs/RAG/RAG_图谱混合检索与真实嵌入评测_报告.md) · [Quiz design](docs/教学模块/QUIZ_出题逻辑调研.md) |
+| Knowledge base and quizzes | [RAG retrieval and evaluation](docs/RAG/RAG_图谱混合检索与真实嵌入评测_报告.md) · [Quiz design](docs/教学模块/QUIZ_出题重构_调研与改进思路.md) |
+| Full documentation index | [docs/README.md](docs/README.md) (grouped by topic, one authoritative doc per topic) |
 | Web tools | [MCP web search design](docs/RAG/MCP_网页搜索工具_调研与实施方案.md) |
 | Deployment and operations | [Docker guide](docs/运维部署/Docker_学习路径与工程化部署.md) · [Operations guide](docs/运维部署/运维_生产上线与日常运营指南.md) |
 | Git collaboration and bilingual documentation | [Git workflow](docs/归档/工程实践/Git_多人协作_工作流调研与学习路径.md) · [README conventions](docs/工程实践/README_编写规范.md) |

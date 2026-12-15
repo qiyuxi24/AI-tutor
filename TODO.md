@@ -8,7 +8,7 @@
 
 ---
 
-## 0. 开发进度快照（2026-11-12 全量复核，2026-11-16 复核校准）
+## 0. 开发进度快照（2026-11-12 全量复核，2026-11-16 复核校准，2026-11-20 数字对齐 AGENTS §7）
 
 > 本节是**唯一**的"现在到哪了"入口。下列数字全部为当日实测（不是文档转述），复跑命令见每项括号。
 > 复核方式：对 §1~§13 的**每一条**未勾选项做了代码级取证（grep/read），判定为
@@ -18,9 +18,9 @@
 
 | 项 | 实测 | 复跑方式 |
 |---|---|---|
-| 后端测试 | **2231 passed / 1 skipped / 7 deselected**（192.55s，2026-11-16） | `backend/venv/Scripts/python.exe -m pytest backend/tests -q -m "not llm_api"`（基线口径唯一维护处 = `AGENTS.md §7`，本节不手工跟改） |
-| 前端测试 | **84 passed / 5 files**（2026-11-16） | `cd frontend && npm test` |
-| 运维后台测试 | **43 passed** | 单独一次 pytest 调用（两边包名都叫 `app`，合跑必 `ModuleNotFoundError`） |
+| 后端测试 | **2498 passed / 1 skipped / 7 deselected**（190.16s，2026-12-14） | `backend/venv/Scripts/python.exe -m pytest backend/tests -q -m "not llm_api"`（**数字以 `AGENTS.md §7` 为唯一维护处**，本节与其同步） |
+| 前端测试 | **234 passed / 21 files**（2026-12-14） | `cd frontend && npm test` |
+| 运维后台测试 | **47 passed**（2026-12-14） | 单独一次 pytest 调用（两边包名都叫 `app`，合跑必 `ModuleNotFoundError`） |
 | 后端代码量 | `backend/app` **31,686 行 / 174 个测试文件**（2026-11-12 快照，不随代码更新） | — |
 | 前端代码量 | `frontend/src` **19,567 行**（不含 `.test.`，同日快照） | — |
 | 后端分层 | `core/` 13 个模块 + `api/v1` 11 个路由文件 | — |
@@ -110,10 +110,19 @@
   - 2026-11-16 复核：仍 0 进度 —— `conversations.py` 6 个端点全无 `notify`/`broadcast`；前端白名单仍未含会话类事件。
 - [ ] **[P2] 事件类型过窄**：前端只认 5 类（`graph_updated`/`quiz_ready`/`kb_updated`/`import_progress`/`error`），后端新增类型不改前端就静默丢弃。这是上面那条的实施约束，不是独立 bug。
   - 2026-11-16 复核：`event_bus.py:51-55` 仍是这 5 类；`chatStore.js` 的 `if/elif` 白名单**无 else**。
-- [ ] **[P0] 长同步端点的结果必须走通知，不能只靠 HTTP 响应**（建图那处 2026-11-15 已闭环，本项只剩 `sections/generate`）
-  - 排查口径：任何**墙钟可能超过 1 分钟**的同步 HTTP 端点都属此列。已修 = `POST /kb/graph/generate`（`runtime.spawn` + `finally` 里 `notify`，见 `done.md` §14.3）。
-  - **唯一剩余物**：`POST /knowledge/node/{id}/sections/generate`（`api/v1/knowledge.py:526-553`）仍是 `await SectionGenerator.generate` 后只 `broadcast(:550)` —— 无 `notify`、无 `task_id`、**断连即取消**。
-  - 更彻底的方向（未做，属结构性改造）：改成 `POST` 立即返 `task_id` + 前端轮询/订阅进度，见 `docs/上下文工程/上下文工程_调研与差距审计.md:466`。
+- [x] **[P0] 长同步端点的结果必须走通知，不能只靠 HTTP 响应** —— **2026-11-20 全部闭环**
+  - 排查口径：任何**墙钟可能超过 1 分钟**的同步 HTTP 端点都属此列。两处已修：
+    ① `POST /kb/graph/generate`（2026-11-15，`runtime.spawn` + `finally` 里 `notify`，见 `done.md` §14.3）；
+    ② `POST /knowledge/node/{id}/sections/generate`（2026-11-20，见 `done.md` §14.6）。
+  - `sections/generate` 的改法：端点只做「校验节点 + 入队」，生成交给
+    `kb/section_generator.start_background_regeneration`（与 Agent 工具 `update_node_sections`
+    **同一出口**：`runtime.spawn` 保强引用 + per-(user,node) `_INFLIGHT` 去重 + `finally` 里
+    `notify(GRAPH_UPDATED, {"node_id": ...})`）。返回 `{"status":"accepted","node_id","force"}`；
+    同节点已在生成中 → **409**（原先没有这个闸门，连点会跑两次管线）。
+  - **未做（结构性，不属本条）**：改成"返 `task_id` + 前端轮询/订阅进度"那套，
+    见 `docs/上下文工程/上下文工程_调研与差距审计.md:466`。当前前端**没有**该端点的调用方
+    （用户侧按钮 2026-09-27 已下线，入口是 Agent 工具），故无需前端改动。
+
 - [ ] **[P1] 对话调用链（M3）三处收尾**（「真流式」已完成，见 `done.md` §4.5）
   - **思考吃光 `max_tokens` → 长回答可能整段空正文**（优先）：`AGENT_MAX_TOKENS=2000` + 允许思考时二者共享预算 —— 真机探针一次 52.8s 全烧在思考上、`content=0`、`finish=length`
   - `strip_think_tags` 仍是**整段正则**（未做流式状态机）：靠 `reasoning_split=True` 让 content 保持纯净；若某网关忽略该参数，流式正文可能短暂含思考标签（存量兜底仍会清库里的文本）
@@ -304,7 +313,7 @@
 ## 7. 评价体系（Assessment）
 
 > 定位：**调研交付物**，建设期属于其他同学（**非本人职责**）；调研已完成、**建设未启动**。
-> 方案已拍板 **A. 独立 `core/assessment/`**（见下）；设计依据 `docs/教学模块/QUIZ_出题逻辑调研.md`、`docs/教学模块/学习进度仪表盘设计.md`。
+> 方案已拍板 **A. 独立 `core/assessment/`**（见下）；设计依据 `docs/教学模块/QUIZ_出题逻辑调研.md`、`docs/归档/教学模块/学习进度仪表盘设计.md`。
 > **不做什么**：不动 `core/quiz/` 的出题 + schema；不动 `agent_tools/tools/grade_answer.py` 对外接口；**不建独立进度表**（沿用 `nodes.mastery` 单一数据源）。
 > **2026-11-12 复核：整节 0 进度** —— `backend/app/core/assessment/` 目录**不存在**，`api/v1/` 无 `assessment.py`（`main.py:168-178` 的 12 个 router 里没有），无任何 `test_assessment_*`。本节 9 条建设项 + 3 条迁移项全部从零。
 
@@ -630,7 +639,7 @@ docker compose build && docker compose up -d          # 重建后再验 /api/hea
 |---|---|---|---|
 | 1 | **服务器追平 origin/main**（§12.2） | ~20 分钟 | 本地累积的产出一次上线，比分头做新功能收益大得多 |
 | 2 | **B3.1/B3.2 接入口**（§6） | 半天 | adapter + 21 例测试都已就绪、**零调用方**；补一个 `POST /collector/preview` + 前端 URL 输入即可兑现两个 TODO |
-| 3 | **§2 长同步端点收口**（`sections/generate`） | 半天 | 建图那条已闭环，这条同样"断连即取消"；照它的写法（`runtime.spawn` + `finally` 里 `notify`）改 |
+| 3 | ~~**§2 长同步端点收口**（`sections/generate`）~~ ✅ 2026-11-20 已闭环 | — | 已照建图那条改（`runtime.spawn` + `finally` 里 `notify` + 409 去重），见 `done.md` §14.6 |
 | 4 | **§10 P1 补 `learning_sessions` 两列 + API** | 1 天 | 表已存在，补 API + 前端消费即可兑现"中断可续"，是 §10 里最便宜的一段 |
 | 5 | **§3 消除 `_build_learn_block` 的 9 处 ⛔** | 1~2 天 | 唯一的架构根因级债务；但风险最高（改的是每轮注入），建议单独开窗做 |
 | 6 | **§7 评价体系** | 数天 | 整块空白，但自述"非本人职责" → **先确认还要不要做** |
