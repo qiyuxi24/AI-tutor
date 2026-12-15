@@ -569,6 +569,7 @@ Write-Host "[运维后端] PID: $($adminBackendProcess.Id)" -ForegroundColor Gre
 Write-Host "[运维后端] 等待服务就绪..." -ForegroundColor Yellow
 $maxRetries = 30
 $retry = 0
+$adminReady = $false
 do {
     Start-Sleep -Seconds 1
     $retry++
@@ -576,10 +577,20 @@ do {
         $response = Invoke-WebRequest -Uri "http://127.0.0.1:8001/health" -UseBasicParsing -TimeoutSec 2
         if ($response.StatusCode -eq 200) {
             Write-Host "[运维后端] 服务已就绪!" -ForegroundColor Green
+            $adminReady = $true
             break
         }
     } catch {}
 } while ($retry -lt $maxRetries)
+
+# 起不来时过去这里是静默的：脚本继续往下走，用户只会在 5174 的浏览器控制台看到
+# "http proxy error: ECONNREFUSED /api/v1/admin/..."，完全不知道是 8001 没起。
+if (-not $adminReady) {
+    Write-Host "[ERROR] [运维后端] 端口 8001 未就绪 —— 运维前端（5174）的任何 /api 请求都会报 ECONNREFUSED。" -ForegroundColor Red
+    Write-Host "        最常见原因：根 .env 没有 ADMIN_SECRET_KEY（运维后台拒绝用源码里的默认密钥启动）。" -ForegroundColor Yellow
+    Write-Host "        生成：openssl rand -hex 32 → 写进根 .env 的 ADMIN_SECRET_KEY=… → 重跑本脚本。" -ForegroundColor Yellow
+    Write-Host "        现场日志：logs\uvicorn-admin.log" -ForegroundColor DarkGray
+}
 
 Write-Host ""
 
