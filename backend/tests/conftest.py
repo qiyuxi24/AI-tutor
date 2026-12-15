@@ -6,7 +6,10 @@ pytest 全局配置：路径设置与共享 fixtures。
 - 单元测试不依赖真实网络/LLM：所有涉及 embedding / LLM 的路径均在测试内 mock
 - 测试不得污染开发库：用量记账 / 待投递通知默认落 `backend/app/data/agent_runs/`，
   见 _isolate_usage_db / _isolate_notices_db
+- 测试不得**依赖**开发库：认证查 users 表也必须隔离（2026-11-18，见 _isolate_users_db）——
+  否则在"没有 data/"的交付包里会整片变红
 """
+import sqlite3
 import sys
 from pathlib import Path
 
@@ -127,7 +130,48 @@ def _isolate_notices_db(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
-def _no_real_llm(monkeypatch):
+def _isolate_users_db(tmp_path, monkeypatch):
+    """认证层的 users 库必须隔离到 tmp（2026-11-18）。
+
+    动机：`auth._users_db_path()` 指向 `DATA_ROOT/knowledge/knowledge.db`，而后者是**用户数据**，
+    按设计不随代码包分发。于是"读开发者本机库"的用例在两处会给出完全不同的结论：
+
+    * 开发机上：真库里有 uid=7 等用户 → 断言通过；
+    * 交付包里（无 `data/`）：`sqlite3.connect(..., mode=ro)` 抛
+      `unable to open database file` → 端点回 500，`test_change_password.py` 3 例与
+      `test_tool_gateway.py` 1 例全红。
+
+    这正是"包内可复现"（D13）要挡的隐式依赖：用例看似零网络，实则依赖本机状态。
+    这里统一给一个**建好 schema、无任何行**的 tmp 库：需要特定 uid 的用例自己插一行
+    （见 `test_auth.py` / `test_tool_gateway.py`），不需要的用例拿到的是干净的
+    `[E-AUTH-003] 用户不存在`（401）而不是 500。
+    """
+    from app.core import auth
+
+    db = tmp_path / "users_isolated" / "knowledge.db"
+    db.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(db))
+    conn.executescript(_USERS_SCHEMA)
+    conn.commit()
+    conn.close()
+    monkeypatch.setattr(auth, "_users_db_path", lambda: db)
+
+
+_USERS_SCHEMA = """
+CREATE TABLE users (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    username TEXT UNIQUE NOT NULL,
+    password_hash TEXT NOT NULL,
+    created_at TEXT DEFAULT (datetime('now')),
+    status TEXT DEFAULT 'active',
+    role TEXT DEFAULT 'user',
+    last_login_at TEXT
+)
+"""
+
+
+@pytest.fixture(autouse=True)
+def _no_real_llm(request, monkeypatch):
     """默认禁止测试打真实 LLM（付费、每次几秒）。
 
     动机与 `_isolate_rag_index` 相同，但后果更重：`lecture_structurer.name_segments`
@@ -142,9 +186,16 @@ def _no_real_llm(monkeypatch):
     结果是那些用例全部假失败。
 
     被调用方自己写了兜底的路径（如起名失败保留机械标题）因此走**降级分支**——
-    这正是生产里网络挂掉时的行为，测起来更真实。需要真打模型的用例标
-    `@pytest.mark.llm_api`（`-m "not llm_api"` 本来就会筛掉）。
+    这正是生产里网络挂掉时的行为，测起来更真实。
+
+    ⚠️ 标了 `@pytest.mark.llm_api` 的用例**必须放行**（2026-11-18 修）：本 fixture 是
+    autouse，会一并盖住真实 API 专项，`-m llm_api` 跑出来 7 例全红，错误是
+    "测试隔离：禁止真实 LLM 调用（请 monkeypatch 打桩）" —— 看上去像模型/网络故障，
+    实际是隔离夹具把被测对象换掉了。原 docstring 写"`-m "not llm_api"` 本来就会筛掉"
+    只对**全量跑**成立，对**专项跑**恰恰相反。
     """
+    if request.node.get_closest_marker("llm_api"):
+        return
     from app.core.llm import clients as clients_mod
     from app.core.llm import fallback as fallback_mod
 

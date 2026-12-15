@@ -11,6 +11,7 @@
 全部零网络、零真实 `data/`：`KnowledgeGraph` 一律换成注入了 `tmp_path` 的工厂。
 """
 import asyncio
+import sqlite3
 
 import pytest
 
@@ -64,8 +65,12 @@ def test_missing_token_error_is_actionable():
 
 
 def test_valid_token_resolves_user_id_and_tolerates_bearer_prefix(tmp_path, monkeypatch):
-    """宿主常把整条 Authorization 头粘进配置 —— 那不是协议错，不该让人排查半天。"""
-    import sqlite3
+    """宿主常把整条 Authorization 头粘进配置 —— 那不是协议错，不该让人排查半天。
+
+    ⚠️ uid=7 必须是**本用例自己建出来的**：`resolve_user` 走 `get_current_user_from_token`
+    → `_ensure_user_active`，会查 users 表。原先这条断言默认开发机上恰好有这个用户，
+    在"无 `data/`"的交付包里就退化成 500/`TokenError`（2026-11-18 实测）。
+    """
     from app.core import auth as auth_core
 
     # `get_current_user_from_token` 会查 users.status（2026-11-16 起），隔离到 tmp 库避免依赖本机 data/。

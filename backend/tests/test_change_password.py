@@ -60,6 +60,9 @@ def _make_client(tmp_path, monkeypatch) -> TestClient:
     monkeypatch.setattr(auth_api, "DB_PATH", str(db))
     # 鉴权层（get_current_user → _ensure_user_active）独立查库，须与注册库指向同一 tmp 文件；
     # 否则在干净 CI（无 data/knowledge/knowledge.db）下报 OperationalError 500。
+    # 只改 `auth_api.DB_PATH` 会让"注册写进 tmp、验签读开发库"分叉（开发机侥幸通过、
+    # 交付包里 500）—— conftest 已把 `_users_db_path` 隔离到无行的空库，这里再指到
+    # 本文件建好的库，两层口径一致。
     monkeypatch.setattr(auth_core, "_users_db_path", lambda: db)
     monkeypatch.setattr(auth_api.login_rate_limiter, "is_allowed", lambda ip: True)
     return TestClient(app)
