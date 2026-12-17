@@ -2,36 +2,27 @@
 /**
  * KbView.vue — 知识库（活动栏「知识库」入口）
  *
- * 一页两态（合并初衷：视频导入本质是「往知识库里加资料」，单列一个一级入口只是多一个
- * 图标，不合心智模型）：
- *   - 资料文件：左窄栏文件树（KbPanel，page-mode）+ 右侧常驻阅读/编辑区（DocWorkspace）。
- *   - 视频导入：从文件树顶部「添加资料 → 视频课程导入」进入，整块换成导入台
- *     （原独立一级页 LectureImportView，原样嵌入），顶部给一条「返回资料文件」。
+ * 只有一态：左窄栏文件树（KbPanel，page-mode）+ 右侧常驻阅读/编辑区（DocWorkspace）。
  *
- * 「资料文件 / 视频导入」这一态由父级 `v-model:tab` 驱动（HomeView 持有 `kbTab`）——
- * 这样课时页「返回」能落回你进来时的那个态（见 HomeView.backFromLecture）。
+ * 视频导入不再是一个并列页面 / 子页签：历史导入的视频与讲义本来就以文件树节点的形式
+ * 显示在这里，所以「添加资料 → 视频课程导入」直接在**本页原地弹对话框**
+ * （`VideoImportDialog`），导入完成关掉即可，树随 SSE `kb_updated`（store.kbEpoch）自动刷新。
  *
  * 右侧工作区是**数据源无关**的 `DocWorkspace`（与节点详情共用同一个组件）：本页只
  * 提供三个适配器函数（读正文 / 存正文 / 取原件），渲染与编辑交互全在组件里。
  *
- * 「在图谱中显示」的副作用（切视图 + 高亮）属 HomeView，本组件只转发意图。
+ * 「在图谱中显示」的副作用（切视图 + 高亮）、课时页下钻都属 HomeView，本组件只转发意图。
  */
 import { computed, ref } from 'vue'
 import { getActivePinia } from 'pinia'
 import KbPanel from '../components/KbPanel.vue'
 import DocWorkspace from '../components/DocWorkspace.vue'
 import SidePanel from '../components/SidePanel.vue'
-import LectureImportView from './LectureImportView.vue'
-import AppIcon from '../components/AppIcon.vue'
+import VideoImportDialog from '../components/VideoImportDialog.vue'
 import { getKbNodeRaw, getKbNodeText, saveKbNodeText } from '../api/kb.js'
 import { useLibraryStore } from '../stores/libraryStore.js'
 
-const props = defineProps({
-  /** 当前态：'files' 资料文件 / 'import' 视频导入（v-model:tab） */
-  tab: { type: String, default: 'files' },
-})
-
-const emit = defineEmits(['show-in-graph', 'open-lecture', 'update:tab'])
+const emit = defineEmits(['show-in-graph', 'open-lecture'])
 const libraryStore = getActivePinia() ? useLibraryStore() : null
 const canWrite = computed(() => (libraryStore ? libraryStore.canWrite : true))
 
@@ -41,6 +32,9 @@ const treeCollapsed = ref(false)
 
 const openedDoc = ref(null)
 const workspaceRef = ref(null)
+
+/** 视频导入对话框（就地弹出，不再整页切换） */
+const importOpen = ref(false)
 
 /**
  * 读正文。`doc.full` 由工作区在「进入编辑」时置上 —— 编辑必须拿全文，
@@ -92,55 +86,41 @@ const isLecture = computed(() => openedDoc.value?.lecture === true)
 <template>
   <div class="kbv">
     <div class="kbv-body">
-      <template v-if="tab === 'files'">
-        <SidePanel
-          side="left"
-          storage-key="kb-page"
-          label="文件列表"
-          :width="treeWidth"
-          :min="220"
-          :max="420"
-          v-model:width="treeWidth"
-          v-model:collapsed="treeCollapsed"
-        >
-          <KbPanel
-            page-mode
-            @show-in-graph="emit('show-in-graph', $event)"
-            @open-file="handleOpenFile"
-            @moved="handleMovedDocs"
-            @open-import="emit('update:tab', 'import')"
-          />
-        </SidePanel>
-
-        <DocWorkspace
-          ref="workspaceRef"
-          :doc="openedDoc"
-          :can-edit="canWrite"
-          :load-text="loadText"
-          :save-text="saveText"
-          :load-raw="loadRaw"
-          :lecture="isLecture"
-          empty-title="从左侧选择一个文件开始阅读"
-          empty-hint="Markdown / 纯文本可以直接在右侧编辑并保存"
-          @open-lecture="(doc) => emit('open-lecture', { docId: doc.id, title: doc.name })"
+      <SidePanel
+        side="left"
+        storage-key="kb-page"
+        label="文件列表"
+        :width="treeWidth"
+        :min="220"
+        :max="420"
+        v-model:width="treeWidth"
+        v-model:collapsed="treeCollapsed"
+      >
+        <KbPanel
+          page-mode
+          @show-in-graph="emit('show-in-graph', $event)"
+          @open-file="handleOpenFile"
+          @moved="handleMovedDocs"
+          @open-import="importOpen = true"
         />
-      </template>
+      </SidePanel>
 
-      <!-- 视频导入：从「添加资料 → 视频课程导入」进来，整块换成导入台；顶部一条返回 -->
-      <div v-else class="kbv-import-wrap">
-        <div class="kbv-import-bar">
-          <button type="button" class="kbv-back" @click="emit('update:tab', 'files')">
-            <AppIcon name="chevronLeft" :size="14" />
-            返回资料文件
-          </button>
-        </div>
-        <LectureImportView
-          class="kbv-import"
-          @go-kb="emit('update:tab', 'files')"
-          @open-lecture="(e) => emit('open-lecture', e)"
-        />
-      </div>
+      <DocWorkspace
+        ref="workspaceRef"
+        :doc="openedDoc"
+        :can-edit="canWrite"
+        :load-text="loadText"
+        :save-text="saveText"
+        :load-raw="loadRaw"
+        :lecture="isLecture"
+        empty-title="从左侧选择一个文件开始阅读"
+        empty-hint="Markdown / 纯文本可以直接在右侧编辑并保存"
+        @open-lecture="(doc) => emit('open-lecture', { docId: doc.id, title: doc.name })"
+      />
     </div>
+
+    <!-- 视频课程导入：原地弹窗，导入完关闭，知识库树自动刷新 -->
+    <VideoImportDialog v-model="importOpen" @open-lecture="(e) => emit('open-lecture', e)" />
   </div>
 </template>
 
@@ -165,42 +145,5 @@ const isLecture = computed(() => openedDoc.value?.lecture === true)
 .kbv :deep(.doc-ws) {
   border: none;
   border-radius: 0;
-}
-
-/* ── 视频导入态：一条返回栏 + 吃满剩余高度的导入台 ── */
-.kbv-import-wrap {
-  flex: 1;
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-  min-height: 0;
-}
-.kbv-import-bar {
-  flex-shrink: 0;
-  padding: 6px 10px;
-  border-bottom: 1px solid var(--color-border);
-}
-.kbv-back {
-  display: inline-flex;
-  align-items: center;
-  gap: 3px;
-  padding: 4px 10px 4px 6px;
-  border: 1px solid var(--color-border);
-  border-radius: var(--radius-md);
-  background: transparent;
-  color: var(--color-text-secondary);
-  font-family: inherit;
-  font-size: var(--font-size-xs);
-  cursor: pointer;
-  transition: background 0.15s, color 0.15s;
-}
-.kbv-back:hover {
-  background: var(--color-bg-hover);
-  color: var(--color-text-primary);
-}
-.kbv-import {
-  flex: 1;
-  min-width: 0;
-  min-height: 0;
 }
 </style>

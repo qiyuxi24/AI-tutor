@@ -1,99 +1,35 @@
 <script setup>
 /**
- * LectureImportView.vue — 视频课程导入（链接 → 讲义 → 知识库）
+ * VideoImportDialog.vue — 视频课程导入（弹窗，嵌入知识库页）
+ *
+ * 原独立一级页 `LectureImportView.vue` 已删除：历史导入的视频/讲义本来就以文件树节点
+ * 的形式显示在知识库页，再单列一个「视频导入」页面就是多一个并列入口。现在「添加资料
+ * → 视频课程导入」在知识库页原地弹这个对话框，导入完关掉即可，知识库树会随 SSE
+ * `kb_updated`（store.kbEpoch）自动刷新。
  *
  * 取词逻辑全在后端（`core/kb/video_import.py`），排队在 `core/kb/import_queue.py`。
- * 本页只有三块：**粘贴 → （可选）预检 → 队列**。
+ * 这里只有三块：**粘贴 →（可选）预检 → 队列**。
  *
- * 一条硬规矩：**队列是唯一真相**。
- * 旧版同时维护「本地任务卡（步骤条 + 结果区）」和「队列面板」两份状态，靠轮询回写
- * 互相追赶（`syncLocalTask` 就是那个补丁）—— 批量导入时两处说的不一样，刷新后本地
- * 那份直接丢。现在服务端把分集阶段（`stage`）、开始时间（`started_at`）都落库了，
- * 页面只需要一件事：拉 `GET /kb/import/tasks` 渲染。SSE 只负责让它更快看到变化。
- *
- * 进度分三层，各自有归属：
- *   任务级  done+failed / total（进度条）
- *   分集级  第 i 集 / 共 n 集（哪一集在跑）
- *   步骤级  查找字幕 → 下载 → 提取 → 转写 → 整理（那一集在第几步）
+ * 硬规矩：**队列是唯一真相**。只拉 `GET /kb/import/tasks`，SSE 只负责更快看到变化。
  */
-import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, reactive, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import { useChatStore } from '../stores/chatStore'
 import {
-  biliLoginPoll, biliLoginQrcode, getKbNodeText, getKbTree, importLecture, inspectLecture,
+  biliLoginPoll, biliLoginQrcode, getKbNodeText, importLecture, inspectLecture,
   lectureItemAction, lectureTaskAction, listLectureTasks, probeLectureImport,
   reorderLectureItem,
 } from '../api/kb.js'
 import { subtitleLanguages, useLectureSettings } from '../utils/lectureSettings.js'
-import KbTextPreviewDialog from '../components/KbTextPreviewDialog.vue'
-import SidePanel from '../components/SidePanel.vue'
-import LectureLibraryPanel from '../components/LectureLibraryPanel.vue'
+import KbTextPreviewDialog from './KbTextPreviewDialog.vue'
 
-const emit = defineEmits(['go-kb', 'open-lecture'])
+const visible = defineModel({ type: Boolean, default: false })
+const emit = defineEmits(['open-lecture'])
 
 const store = useChatStore()
 const settings = useLectureSettings()
 
-// ── 左栏「课程库」：与对话/图谱侧栏同一套 SidePanel（可拖宽 / 可折叠 / 持久化）──
-const libraryWidth = ref(268)
-const libraryCollapsed = ref(false)
-const mainRef = ref(null)
-/** KB 树里所有已结构化的讲义（队列只留最近 20 个任务，老讲义得从树里找） */
-const kbLectures = ref([])
-
-/** 目录树里 type=file 且 lecture=true 的就是结构化讲义（与 KbView 的判定一致） */
-function collectLectures(nodes, out = []) {
-  for (const n of nodes || []) {
-    if (n.type === 'file' && n.lecture) out.push({ docId: Number(n.id), title: n.name })
-    else if (n.children?.length) collectLectures(n.children, out)
-  }
-  return out
-}
-
-async function refreshKbLectures() {
-  try {
-    const { data } = await getKbTree()
-    kbLectures.value = collectLectures(data.tree || [])
-  } catch { /* 拉取失败不弹错：下次刷新/通知会再来 */ }
-}
-
-function scrollToTop() {
-  mainRef.value?.scrollTo?.({ top: 0, behavior: 'smooth' })
-}
-
-/** 侧栏点「导入中任务」→ 展开那一条的分集明细并滚回顶部 */
-function focusTask(taskId) {
-  const next = new Set(expanded.value)
-  next.add(taskId)
-  expanded.value = next
-  scrollToTop()
-}
-
-/**
- * 侧栏点某一集讲义 → 走全屏课时页路由（与队列的「看讲义」、节点详情「视频出处」
- * 同一条 open-lecture 通路）。课时页自带时间轴侧栏，给它整屏才不挤；返回时回到
- * 本页，课程库侧栏与滚动位置都还在。
- * 记住最后打开的那一集：返回后侧栏仍高亮它（本视图切换时会重挂，故存 localStorage）。
- */
-const ACTIVE_DOC_KEY = 'lecture_active_doc'
-const activeDocId = ref(Number(localStorage.getItem(ACTIVE_DOC_KEY) || 0) || 0)
-
-function goLecture(docId, title = '') {
-  if (!docId) return
-  activeDocId.value = Number(docId)
-  localStorage.setItem(ACTIVE_DOC_KEY, String(activeDocId.value))
-  emit('open-lecture', { docId, title })
-}
-
-function selectLecture(item) {
-  if (!item?.docId) return
-  goLecture(item.docId, item.title || '')
-}
-
 // ── 状态字典（顺序 = 执行顺序；key 与后端 video_import.STAGE_* 一一对应）──
-// `structure` = 生成讲义（语义切片 + 逐点成文）：只有 `level=lecture` 才会出现，
-// `transcript` 档位停在 `compose`。放在 `compose` 之后是刻意的 —— compose 产出的是
-// 转写稿，structure 才是把转写稿变成讲义的那一步。
 const STEPS = [
   { key: 'subtitle', label: '查找字幕' },
   { key: 'download', label: '下载音频' },
@@ -114,7 +50,7 @@ const url = ref('')
 const deps = ref(null)
 const submitting = ref(false)
 const inspecting = ref(false)
-const report = ref(null)       // 预检结果（可选路径；null = 没检查过）
+const report = ref(null)
 const tasks = ref([])
 const expanded = ref(new Set())
 const fetchedAt = ref(0)
@@ -125,12 +61,10 @@ let refreshTimer = null
 let clockTimer = null
 
 // ── 队列 ──────────────────────────────────────────────
-
 const openTasks = computed(() => tasks.value.filter((t) => OPEN.includes(t.status)))
 const closedTasks = computed(() => tasks.value.filter((t) => !OPEN.includes(t.status)))
 const hasOpen = computed(() => openTasks.value.length > 0)
 const linkCount = computed(() => url.value.split(/\r?\n/).filter((l) => l.trim()).length)
-/** 历史区默认只显示最近一个：刚导完的讲义要能立刻点开预览，老任务不该占屏 */
 const visibleClosed = computed(() => (
   expanded.value.has('__history') ? closedTasks.value : closedTasks.value.slice(0, 1)
 ))
@@ -145,13 +79,10 @@ async function refreshQueue() {
     const { data } = await listLectureTasks()
     tasks.value = sortTasks(data.tasks || [])
     fetchedAt.value = Date.now()
-  } catch {
-    // 拉取失败不弹错：下一轮（SSE 或兜底轮询）会再来
-  }
+  } catch { /* 下一轮会再来 */ }
   syncTimers()
 }
 
-/** SSE 已经说明有变化 → 晚 1.5s 拉一次，省掉每来一条事件都打接口 */
 function refreshSoon() {
   if (refreshTimer) return
   refreshTimer = setTimeout(() => {
@@ -166,7 +97,6 @@ function syncTimers() {
   if (!open && pollTimer) { clearInterval(pollTimer); pollTimer = null }
 }
 
-/** 距上次拉取过了多少秒（依赖 `tick`：秒针每秒 +1 触发重算，而不是每 15 秒跳一格） */
 const sinceFetch = computed(() => {
   void tick.value
   return Math.max(0, Math.round((Date.now() - fetchedAt.value) / 1000))
@@ -203,7 +133,6 @@ function itemIndex(t, item) {
   return (t.items || []).findIndex((i) => i.id === item.id) + 1
 }
 
-/** 分集在第几步（-1 = 还没有阶段信息） */
 function stepIndex(item) {
   return STEPS.findIndex((s) => s.key === item?.stage)
 }
@@ -222,7 +151,6 @@ function stepState(item, step) {
 function itemMeta(t, item) {
   if (item.status === 'running') {
     const label = STAGE_LABEL[item.stage] || '准备中'
-    // 段内进度只有 SSE 有（后端不落库：转写一集要报几十次，写库没意义）
     return item._prog ? `${label} · ${item._prog.index}/${item._prog.total} 段` : label
   }
   if (item.status === 'done') {
@@ -245,7 +173,6 @@ function toggleItems(taskId) {
 }
 
 // ── 操作 ──────────────────────────────────────────────
-
 async function actTask(taskId, action) {
   try {
     await lectureTaskAction(taskId, action)
@@ -274,14 +201,12 @@ async function moveItem(task, item, delta) {
 }
 
 // ── 提交 / 预检 ───────────────────────────────────────
-
 function payloadFor(links) {
   const payload = {
     urls: links,
     transcript_source: settings.transcriptSource,
     expand: settings.expand,
     slides: settings.slides,
-    // 讲义产出档位：`lecture` 在导入阶段就把切片与正文做完，用户不用再点「结构化这集」
     level: settings.lectureLevel,
   }
   const langs = subtitleLanguages()
@@ -290,8 +215,6 @@ function payloadFor(links) {
   return payload
 }
 
-/** 依赖够不够**只由后端判定**（`missing_requirements` 按链接 + 模式逐条查），
- *  前端复制一份判定就是双源漂移：B 站平台字幕本来零依赖，却被 `!d.yt_dlp` 拦死。 */
 async function submit() {
   const links = url.value.split(/\r?\n/).map((l) => l.trim()).filter(Boolean)
   if (!links.length || submitting.value) return
@@ -309,7 +232,6 @@ async function submit() {
   }
 }
 
-/** 可选预检：先看清楚"这链接有几集、要多久、有没有字幕、缺什么"再决定 */
 async function doInspect() {
   const links = url.value.split(/\r?\n/).map((l) => l.trim()).filter(Boolean)
   if (!links.length || inspecting.value) return
@@ -339,8 +261,7 @@ function reportMeta(row) {
   return bits.join(' · ')
 }
 
-// ── 依赖自检（只在有缺口时提示，不常驻四个 chip）──────────
-
+// ── 依赖自检 ──────────────────────────────────────────
 const depProblems = computed(() => {
   const d = deps.value
   if (!d) return []
@@ -368,7 +289,7 @@ async function probe() {
   }
 }
 
-// ── B 站扫码登录（凭证只留在服务端）────────────────────
+// ── B 站扫码登录 ──────────────────────────────────────
 const qr = reactive({ visible: false, loading: false, key: '', image: '', status: 'waiting', message: '' })
 let qrTimer = null
 
@@ -422,22 +343,17 @@ const preview = reactive({
   visible: false, loading: false, name: '', markdown: '', chars: 0, totalChars: 0, truncated: false,
 })
 
-/**
- * 课时页入口的 doc_id。
- * 契约上「课时详情」按 KB 文件节点 id 取，而导入队列里这一集的落点记在 `node_id`
- * （讲义就是那个 KB 文件节点）；后端若另给 `doc_id` 则以它为准。
- * 两者都取不到 → 返回 null，按钮置灰而不是给个点了没反应的链接。
- */
 function itemDocId(item) {
   const id = item?.doc_id ?? item?.node_id
   return id == null || id === '' ? null : id
 }
 
-/** 「看讲义」：跳到课时页（知识点时间轴 + 截图 + 一键回跳原视频） */
+/** 「看讲义」：切到课时页（知识点时间轴）。对话框先关掉，避免盖在新页面上。 */
 function openLectureView(item) {
   const docId = itemDocId(item)
   if (!docId) return
-  goLecture(docId, item.title || '')
+  visible.value = false
+  emit('open-lecture', { docId: Number(docId), title: item.title || '' })
 }
 
 async function openPreview(item) {
@@ -460,9 +376,7 @@ async function openPreview(item) {
   }
 }
 
-// ── 生命周期 ──────────────────────────────────────────
-
-// SSE 进度：先就地更新那一行的阶段（不等下一次拉取），再延迟同步一次计数
+// ── 生命周期 / 联动 ───────────────────────────────────
 watch(() => store.importProgress, (p) => {
   if (!p) return
   const task = tasks.value.find((t) => t.id === p.task_id)
@@ -479,12 +393,11 @@ watch(() => store.importProgress, (p) => {
   }
 })
 
-// 后台任务已落库的通知（kb_updated）→ 立刻重拉队列与讲义目录
-watch(() => store.kbEpoch, () => { refreshSoon(); refreshKbLectures() })
-
-onMounted(async () => {
-  await Promise.all([probe(), refreshQueue(), refreshKbLectures()])
-  clockTimer = setInterval(() => { tick.value += 1 }, 1000)
+// 打开对话框时拉一次现状（不在挂载时拉：本组件常驻 KbView，省掉无谓请求）
+watch(visible, async (open) => {
+  if (!open) return
+  await Promise.all([probe(), refreshQueue()])
+  if (!clockTimer) clockTimer = setInterval(() => { tick.value += 1 }, 1000)
 })
 
 onBeforeUnmount(() => {
@@ -496,44 +409,26 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="li-layout">
-    <!-- 左栏：课程库（导入中任务 + 已产出讲义），与对话/图谱侧栏同一套可拖宽/可折叠 -->
-    <SidePanel
-      class="li-library"
-      side="left"
-      label="课程库"
-      storage-key="lecture-lib"
-      :min="220"
-      :max="400"
-      v-model:width="libraryWidth"
-      v-model:collapsed="libraryCollapsed"
-    >
-      <LectureLibraryPanel
-        :tasks="tasks"
-        :kb-lectures="kbLectures"
-        :active-doc-id="activeDocId"
-        @new-import="scrollToTop"
-        @focus-task="focusTask"
-        @select="selectLecture"
-        @go-kb="emit('go-kb')"
-      />
-    </SidePanel>
-
-    <div ref="mainRef" class="page-scroll li-main-scroll">
-    <main class="page-inner page-inner--narrow li">
-      <header class="li-head">
-        <div>
-          <h1 class="page-title">视频课程导入</h1>
-          <p class="page-sub">
-            粘贴 B 站 / YouTube 链接，先取平台字幕，没有字幕才语音转写；讲义直接进知识库。
-          </p>
-        </div>
+  <el-dialog
+    v-model="visible"
+    title="视频课程导入"
+    width="760px"
+    top="5vh"
+    append-to-body
+    class="vi-dialog"
+    :close-on-click-modal="false"
+  >
+    <div class="vi">
+      <div class="vi-row">
+        <p class="vi-sub">
+          粘贴 B 站 / YouTube 链接，先取平台字幕，没有字幕才语音转写；讲义直接进知识库。
+        </p>
         <button type="button" class="li-ghost" @click="openBiliLogin">
           {{ deps?.cookie ? `B 站：${cookieText()}` : '登录 B 站' }}
         </button>
-      </header>
+      </div>
 
-      <!-- 环境：只在有缺口时出现一行，不再常驻四个状态 chip -->
+      <!-- 环境：只在有缺口时出现一行 -->
       <div v-if="depProblems.length" class="li-warn">
         <span class="li-warn-dot" aria-hidden="true" />
         <span>{{ depProblems.join('；') }}</span>
@@ -564,19 +459,14 @@ onBeforeUnmount(() => {
             >
               {{ inspecting ? '检查中…' : '先检查' }}
             </button>
-            <el-button
-              type="primary"
-              :loading="submitting"
-              :disabled="!linkCount"
-              @click="submit"
-            >
+            <el-button type="primary" :loading="submitting" :disabled="!linkCount" @click="submit">
               加入队列
             </el-button>
           </div>
         </div>
       </section>
 
-      <!-- 预检结果（可选路径） -->
+      <!-- 预检结果 -->
       <section v-if="report" class="li-card">
         <header class="li-card-head">
           <h3>检查结果</h3>
@@ -585,9 +475,7 @@ onBeforeUnmount(() => {
         <ul class="li-report">
           <li v-for="row in report.links" :key="row.url">
             <span class="li-report-title" :title="row.url">{{ row.title || row.url }}</span>
-            <span class="li-report-meta">
-              {{ row.note || reportMeta(row) }}
-            </span>
+            <span class="li-report-meta">{{ row.note || reportMeta(row) }}</span>
           </li>
         </ul>
         <footer class="li-card-foot">
@@ -598,19 +486,14 @@ onBeforeUnmount(() => {
         </footer>
       </section>
 
-      <!-- 队列（唯一真相） -->
+      <!-- 导入队列 -->
       <section v-if="openTasks.length" class="li-card li-queue">
         <header class="li-card-head">
           <h3>导入队列</h3>
           <span class="li-hint">同一时间只跑一集 · 暂停/取消在集与集之间生效</span>
         </header>
 
-        <article
-          v-for="t in openTasks"
-          :key="t.id"
-          class="li-task"
-          :class="t.status"
-        >
+        <article v-for="t in openTasks" :key="t.id" class="li-task" :class="t.status">
           <div class="li-task-head">
             <span class="li-status" :class="t.status">
               <i aria-hidden="true" />{{ STATUS[t.status] || t.status }}
@@ -624,21 +507,13 @@ onBeforeUnmount(() => {
               <template v-if="taskEta(t)">· 约剩 {{ fmtSecs(taskEta(t)) }}</template>
             </span>
             <span class="li-task-actions">
-              <button
-                v-if="t.status === 'running' || t.status === 'pending'"
-                type="button" class="li-link" @click="actTask(t.id, 'pause')"
-              >暂停</button>
-              <button
-                v-if="t.status === 'paused'"
-                type="button" class="li-link" @click="actTask(t.id, 'resume')"
-              >继续</button>
-              <button
-                v-if="t.failed"
-                type="button" class="li-link" @click="actTask(t.id, 'retry')"
-              >重试失败</button>
-              <button
-                type="button" class="li-link danger" @click="actTask(t.id, 'cancel')"
-              >取消</button>
+              <button v-if="t.status === 'running' || t.status === 'pending'" type="button"
+                      class="li-link" @click="actTask(t.id, 'pause')">暂停</button>
+              <button v-if="t.status === 'paused'" type="button" class="li-link"
+                      @click="actTask(t.id, 'resume')">继续</button>
+              <button v-if="t.failed" type="button" class="li-link"
+                      @click="actTask(t.id, 'retry')">重试失败</button>
+              <button type="button" class="li-link danger" @click="actTask(t.id, 'cancel')">取消</button>
             </span>
           </div>
 
@@ -647,21 +522,18 @@ onBeforeUnmount(() => {
             <i :style="{ width: progressPercent(t) + '%' }" />
           </div>
 
-          <!-- 正在跑的那一集：三层进度落到一行 -->
           <div v-if="runningItem(t)" class="li-now">
             <span class="li-now-title">
               第 {{ itemIndex(t, runningItem(t)) }} 集
               <b>{{ runningItem(t).title || '（未命名）' }}</b>
             </span>
             <ol class="li-steps">
-              <li
-                v-for="step in STEPS" :key="step.key"
-                :class="stepState(runningItem(t), step)"
-              >{{ step.label }}</li>
+              <li v-for="step in STEPS" :key="step.key" :class="stepState(runningItem(t), step)">
+                {{ step.label }}
+              </li>
             </ol>
           </div>
 
-          <!-- 分集明细（默认折叠：队列要能一屏看完） -->
           <button type="button" class="li-items-toggle" @click="toggleItems(t.id)">
             {{ expanded.has(t.id) ? '收起分集' : `展开 ${t.items.length} 集` }}
           </button>
@@ -674,8 +546,7 @@ onBeforeUnmount(() => {
               <span class="li-item-actions">
                 <button v-if="it.status === 'done' && it.node_id" type="button"
                         class="li-link" @click="openPreview(it)">预览</button>
-                <button v-if="it.status === 'done'" type="button"
-                        class="li-link"
+                <button v-if="it.status === 'done'" type="button" class="li-link"
                         :disabled="!itemDocId(it)"
                         :title="itemDocId(it) ? '打开课时页（知识点时间轴）' : '这一集还没有可打开的讲义'"
                         @click="openLectureView(it)">看讲义</button>
@@ -695,7 +566,7 @@ onBeforeUnmount(() => {
         </article>
       </section>
 
-      <!-- 已完成 / 已取消：最近一个总是露出来（刚导完要能立刻预览），其余折叠 -->
+      <!-- 已完成 / 已取消：最近一个总露出，其余折叠 -->
       <section v-if="closedTasks.length" class="li-card li-history">
         <button type="button" class="li-history-head" @click="toggleItems('__history')">
           <span>历史任务</span>
@@ -704,19 +575,12 @@ onBeforeUnmount(() => {
             {{ expanded.has('__history') ? '只看最近一个' : '展开全部' }}
           </span>
         </button>
-        <article
-          v-for="t in visibleClosed"
-          :key="t.id"
-          class="li-task"
-          :class="t.status"
-        >
+        <article v-for="t in visibleClosed" :key="t.id" class="li-task" :class="t.status">
           <div class="li-task-head">
             <span class="li-status" :class="t.status">
               <i aria-hidden="true" />{{ STATUS[t.status] || t.status }}
             </span>
-            <span class="li-task-title" :title="t.title || t.id">
-              {{ t.title || '未命名导入' }}
-            </span>
+            <span class="li-task-title" :title="t.title || t.id">{{ t.title || '未命名导入' }}</span>
             <span class="li-task-count">{{ t.done }} / {{ t.total }} 集</span>
             <span class="li-task-time">{{ fmtSecs(t.elapsed_secs) }}</span>
             <span class="li-task-actions">
@@ -736,8 +600,7 @@ onBeforeUnmount(() => {
               <span class="li-item-actions">
                 <button v-if="it.status === 'done' && it.node_id" type="button"
                         class="li-link" @click="openPreview(it)">预览</button>
-                <button v-if="it.status === 'done'" type="button"
-                        class="li-link"
+                <button v-if="it.status === 'done'" type="button" class="li-link"
                         :disabled="!itemDocId(it)"
                         :title="itemDocId(it) ? '打开课时页（知识点时间轴）' : '这一集还没有可打开的讲义'"
                         @click="openLectureView(it)">看讲义</button>
@@ -749,14 +612,12 @@ onBeforeUnmount(() => {
         </article>
       </section>
 
-      <p v-if="openTasks.length || closedTasks.length" class="li-foot">
-        任务在后台继续，可以离开本页；完成时会弹提示。
-        <button type="button" class="li-link" @click="emit('go-kb')">去知识库</button>
+      <p v-if="openTasks.length" class="li-foot">
+        任务在后台继续，可以关掉这个窗口；导完会弹提示，知识库树会自动更新。
       </p>
-    </main>
     </div>
 
-    <!-- B 站扫码登录 -->
+    <!-- B 站扫码登录（嵌在弹窗里） -->
     <el-dialog v-model="qr.visible" title="登录 B 站" width="300px" align-center
                append-to-body @closed="stopQrTimer">
       <div class="li-qr">
@@ -764,11 +625,11 @@ onBeforeUnmount(() => {
         <div v-else class="li-qr-empty">二维码生成中…</div>
         <p class="li-qr-status" :class="qr.status">{{ qrStatusText() }}</p>
         <p class="li-hint">
-          手机 B 站 App →「我的」→ 扫一扫。凭证只保存在服务端，
-          会员课与 AI 总结字幕需要它。
+          手机 B 站 App →「我的」→ 扫一扫。凭证只保存在服务端，会员课与 AI 总结字幕需要它。
         </p>
-        <el-button v-if="['expired', 'error'].includes(qr.status)" size="small"
-                   @click="openBiliLogin">刷新二维码</el-button>
+        <el-button v-if="['expired', 'error'].includes(qr.status)" size="small" @click="openBiliLogin">
+          刷新二维码
+        </el-button>
       </div>
     </el-dialog>
 
@@ -782,39 +643,37 @@ onBeforeUnmount(() => {
       :truncated="preview.truncated"
       :loading="preview.loading"
     />
-  </div>
+  </el-dialog>
 </template>
 
-<style scoped>
-/* ── 两栏布局：左「课程库」侧栏 + 右滚动内容（对齐 KbView 的两栏范式）── */
-.li-layout {
-  display: flex;
-  align-items: stretch;
-  height: 100%;
-  overflow: hidden;
-  background: var(--color-bg-page);
+<!-- 弹窗内部滚动（el-dialog__body 是 Element 内部元素，需非 scoped 才命中） -->
+<style>
+.vi-dialog .el-dialog__body {
+  max-height: 74vh;
+  overflow-y: auto;
+  padding-top: 6px;
 }
-.li-main-scroll {
-  flex: 1;
-  min-width: 0;
-}
+</style>
 
-.li {
+<style scoped>
+.vi {
   display: flex;
   flex-direction: column;
   gap: 14px;
 }
-
-/* ── 页头 ── */
-.li-head {
+.vi-row {
   display: flex;
   align-items: flex-start;
   justify-content: space-between;
   gap: 16px;
 }
-.li-head .page-sub { max-width: 52ch; }
+.vi-sub {
+  margin: 0;
+  max-width: 52ch;
+  font-size: var(--font-size-xs);
+  color: var(--color-text-tertiary);
+}
 
-/* 次要按钮统一形态：无边框文字，hover 才有底色（避免一行里堆三种按钮样式） */
 .li-ghost {
   flex-shrink: 0;
   padding: 6px 10px;
@@ -845,7 +704,6 @@ onBeforeUnmount(() => {
 }
 .li-link:hover { text-decoration: underline; }
 .li-link.danger { color: var(--color-danger); }
-/* 置灰态（如「看讲义」拿不到 doc_id）：不可点也不变色，避免误以为能进 */
 .li-link:disabled {
   color: var(--color-text-placeholder);
   opacity: 0.6;
@@ -858,7 +716,6 @@ onBeforeUnmount(() => {
   color: var(--color-text-tertiary);
 }
 
-/* ── 环境提示：只有缺口才出现 ── */
 .li-warn {
   display: flex;
   align-items: center;
@@ -877,7 +734,6 @@ onBeforeUnmount(() => {
   flex-shrink: 0;
 }
 
-/* ── 粘贴区 ── */
 .li-compose {
   display: flex;
   flex-direction: column;
@@ -900,7 +756,6 @@ onBeforeUnmount(() => {
   gap: 8px;
 }
 
-/* ── 卡片（预检 / 队列） ── */
 .li-card {
   border: 1px solid var(--color-border);
   border-radius: var(--radius-lg);
@@ -930,7 +785,6 @@ onBeforeUnmount(() => {
   border-top: 1px solid var(--color-border-soft);
 }
 
-/* ── 预检结果 ── */
 .li-report {
   list-style: none;
   margin: 0;
@@ -958,7 +812,6 @@ onBeforeUnmount(() => {
   color: var(--color-text-tertiary);
 }
 
-/* ── 队列：任务行 ── */
 .li-task + .li-task {
   margin-top: 14px;
   padding-top: 14px;
@@ -1026,7 +879,6 @@ onBeforeUnmount(() => {
 .li-task.failed .li-bar i { background: var(--color-danger); }
 .li-task.paused .li-bar i { background: var(--color-warning); }
 
-/* 正在跑的那一集 */
 .li-now {
   display: flex;
   flex-direction: column;
@@ -1065,7 +917,6 @@ onBeforeUnmount(() => {
   background: var(--color-border);
 }
 .li-steps li::marker { content: ''; }
-/* 状态不只靠颜色区分：当前步加粗、失败步加下划线 */
 .li-steps li.active { color: var(--color-accent); font-weight: 600; }
 .li-steps li.done { color: var(--color-success); }
 .li-steps li.failed { color: var(--color-danger); text-decoration: underline; }
@@ -1082,7 +933,6 @@ onBeforeUnmount(() => {
 }
 .li-items-toggle:hover { color: var(--color-text-primary); }
 
-/* 分集列表 */
 .li-items {
   list-style: none;
   margin: 8px 0 0;
@@ -1149,7 +999,6 @@ onBeforeUnmount(() => {
 .li-move:hover:not(:disabled) { background: var(--color-bg-hover); color: var(--color-text-primary); }
 .li-move:disabled { opacity: 0.35; cursor: default; }
 
-/* ── 历史任务 ── */
 .li-history { padding: 10px 14px; }
 .li-history-head {
   display: flex;
@@ -1170,12 +1019,8 @@ onBeforeUnmount(() => {
   margin: 0;
   font-size: var(--font-size-xs);
   color: var(--color-text-tertiary);
-  display: flex;
-  gap: 8px;
-  align-items: center;
 }
 
-/* ── 扫码登录 ── */
 .li-qr {
   display: flex;
   flex-direction: column;

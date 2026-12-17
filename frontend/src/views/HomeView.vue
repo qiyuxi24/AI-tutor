@@ -277,12 +277,9 @@ function handleGoLearn(nodeId) {
   store.startLearning(nodeId, name)
 }
 
-// ─── 视频课时页（知识库「视频导入」/ 资料文件 / 节点详情「视频出处」进来）───
+// ─── 视频课时页（知识库 / 节点详情「视频出处」下钻进来）───
 // 课时页是下钻的**子页面**，不占左栏导航项：返回时回到知识库页 —— 用户的心智模型是
-// "我进去看了下细节"，而不是"我换了个一级页面"。回到哪个子页签由 `lectureReturnTab`
-// 记：从「视频导入」进就回「视频导入」，从「资料文件」进就回「资料文件」。
-const kbTab = ref('files')                 // 知识库页当前子页签：'files' | 'import'
-const lectureReturnTab = ref('import')     // 从课时页返回时要落回的知识库子页签
+// "我进去看了下细节"，而不是"我换了个一级页面"。
 const lectureDocId = ref(0)
 const lectureTitle = ref('')
 const lectureAt = ref(null)      // 落点（秒）：来自「视频出处」的 locator；null = 从头开始
@@ -295,17 +292,14 @@ const lectureAt = ref(null)      // 落点（秒）：来自「视频出处」�
  */
 function openLecture(docId, title = '', at = null) {
   if (!docId) return
-  // 记住从哪个知识库子页签进来的（图谱页节点详情进来时无页签，回「视频导入」最合理）
-  lectureReturnTab.value = viewMode.value === 'kb' ? kbTab.value : 'import'
   lectureDocId.value = Number(docId) || 0
   lectureTitle.value = title || ''
   lectureAt.value = Number.isFinite(at) ? at : null
   viewMode.value = 'lecture-detail'
 }
 
-/** 课时页「返回」：回到进来时的知识库子页签 */
+/** 课时页「返回」：回到知识库页 */
 function backFromLecture() {
-  kbTab.value = lectureReturnTab.value
   viewMode.value = 'kb'
 }
 
@@ -822,19 +816,17 @@ const slideTransition = {
         @open-node-card="handleOpenImNodeCard"
       />
 
-      <!-- 知识库页：两个子页签（资料文件 / 视频导入）共用这一页 —— 视频导入不再是
-           一级入口，作为子页签嵌进来（见 KbView.vue）。
-           资料文件：左栏文件树（KbPanel）+ 右侧常驻阅读/编辑区（DocWorkspace）；
-           视频导入：原独立导入页（课程库 + 导入台）原样嵌入。 -->
+      <!-- 知识库页：左栏文件树（KbPanel）+ 右侧常驻阅读/编辑区（DocWorkspace）。
+           视频导入在本页内以对话框弹出（见 KbView.vue / VideoImportDialog.vue），
+           不再是并列的一级入口或子页签。 -->
       <KbView
         v-if="viewMode === 'kb'"
-        v-model:tab="kbTab"
         :key="`${viewEpoch}-${libraryStore.libraryEpoch}`"
         @show-in-graph="handleShowInGraph"
         @open-lecture="(e) => openLecture(e.docId, e.title)"
       />
 
-      <!-- 视频课时页：从知识库「视频导入」/「资料文件」或节点详情「视频出处」下钻进来。
+      <!-- 视频课时页：从知识库或节点详情「视频出处」下钻进来。
            key 里带 docId —— 换一集必须整体重挂（标题/时间轴/选中项都换），
            再带上 viewEpoch 才能享受开发态后端重载后的自动刷新。 -->
       <LectureDetailView
