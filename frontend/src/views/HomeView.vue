@@ -2,7 +2,8 @@
 /**
  * HomeView.vue — 主视图（编排层）
  *
- * 布局：左侧活动栏 + 内容区（对话 / 图谱 / 知识库 / 视频导入 / 出题 / 设置），无顶部栏（沉浸式）。
+ * 布局：左侧活动栏 + 内容区（对话 / 图谱 / 知识库 / 广场 / 消息 / 出题 / 设置），无顶部栏（沉浸式）。
+ * 视频导入已并入知识库页，作为「资料文件 / 视频导入」两个子页签之一（见 KbView.vue）。
  * 资源采集已改为后端 AI 工具（`search_resources` / `collect_resources`），前端入口下线：
  * CollectorView.vue 保留但不再挂载。
  * 知识库有两个入口、同一个组件 KbPanel：独立页（KbView）与图谱页右侧可收起的侧栏
@@ -46,7 +47,6 @@ import LoginDialog from '../components/LoginDialog.vue'
 import KbPanel from '../components/KbPanel.vue'
 import QuizView from './QuizView.vue'
 import KbView from './KbView.vue'
-import LectureImportView from './LectureImportView.vue'
 import LectureDetailView from './LectureDetailView.vue'
 import SettingsView from './SettingsView.vue'
 import PlazaView from './PlazaView.vue'
@@ -184,11 +184,11 @@ async function handleOpenImNodeCard(card) {
 }
 
 /**
- * 活动栏高亮用哪个 id：课时页是「视频导入」的下钻子页，不是一级页面
- * （它没有自己的导航项）。不做这层映射的话，进课时页时左栏会**一个都不亮**，
- * 看起来像"没选中任何页面"。
+ * 活动栏高亮用哪个 id：课时页是「视频导入」的下钻子页，不占独立导航项
+ * （视频导入现在是知识库页的子页签）——所以课时页高亮「知识库」。
+ * 不做这层映射的话，进课时页时左栏会**一个都不亮**，看起来像"没选中任何页面"。
  */
-const activityView = computed(() => (viewMode.value === 'lecture-detail' ? 'lecture' : viewMode.value))
+const activityView = computed(() => (viewMode.value === 'lecture-detail' ? 'kb' : viewMode.value))
 
 // ─── 图谱布局（力导向 / 思维导图 / 大括号）───
 // 真值源 = utils/graphLayout.js 的模块级单例，**唯一切换入口在设置页「知识图谱 · 布局」**。
@@ -277,10 +277,12 @@ function handleGoLearn(nodeId) {
   store.startLearning(nodeId, name)
 }
 
-// ─── 视频课时页（导入页「看讲义」/ 节点详情「视频出处」进来）───
-// 课时页是从导入页/节点详情下钻的**子页面**，不占左栏导航项：
-// 左栏的 'lecture' 仍指向导入页，返回时回那里 —— 用户的心智模型是"我进去看了下细节"，
-// 而不是"我换了个一级页面"。
+// ─── 视频课时页（知识库「视频导入」/ 资料文件 / 节点详情「视频出处」进来）───
+// 课时页是下钻的**子页面**，不占左栏导航项：返回时回到知识库页 —— 用户的心智模型是
+// "我进去看了下细节"，而不是"我换了个一级页面"。回到哪个子页签由 `lectureReturnTab`
+// 记：从「视频导入」进就回「视频导入」，从「资料文件」进就回「资料文件」。
+const kbTab = ref('files')                 // 知识库页当前子页签：'files' | 'import'
+const lectureReturnTab = ref('import')     // 从课时页返回时要落回的知识库子页签
 const lectureDocId = ref(0)
 const lectureTitle = ref('')
 const lectureAt = ref(null)      // 落点（秒）：来自「视频出处」的 locator；null = 从头开始
@@ -293,10 +295,18 @@ const lectureAt = ref(null)      // 落点（秒）：来自「视频出处」�
  */
 function openLecture(docId, title = '', at = null) {
   if (!docId) return
+  // 记住从哪个知识库子页签进来的（图谱页节点详情进来时无页签，回「视频导入」最合理）
+  lectureReturnTab.value = viewMode.value === 'kb' ? kbTab.value : 'import'
   lectureDocId.value = Number(docId) || 0
   lectureTitle.value = title || ''
   lectureAt.value = Number.isFinite(at) ? at : null
   viewMode.value = 'lecture-detail'
+}
+
+/** 课时页「返回」：回到进来时的知识库子页签 */
+function backFromLecture() {
+  kbTab.value = lectureReturnTab.value
+  viewMode.value = 'kb'
 }
 
 // ─── 节点详情弹窗 ───
@@ -355,12 +365,6 @@ function openAccountSwitch() {
 /** 登录/注册成功：必须重载，否则 store 里还是上一个账号的图谱与对话记录 */
 function handleLoginSuccess() {
   window.location.reload()
-}
-
-/** 视频导入页「去知识库」：知识库面板挂在图谱视图右侧（没有独立的 kb 视图） */
-/** 视频导入页「去知识库」→ 独立知识库页（不再绕回图谱页） */
-function handleGoKb() {
-  viewMode.value = 'kb'
 }
 
 function handleActivitySelect(id) {
@@ -818,26 +822,19 @@ const slideTransition = {
         @open-node-card="handleOpenImNodeCard"
       />
 
-      <!-- 知识库独立页：左栏文件树（KbPanel）+ 右侧常驻阅读/编辑区（DocWorkspace）。
-           与图谱页右侧栏共用同一份 KbPanel，但两处职责不同：侧栏窄、只够边看图边挑资料
-           （单击选中 / 双击弹只读预览），独立页是集中阅读与修改（单击即送正文到右侧，
-           .md/.markdown/.txt 可直接编辑保存）。DocWorkspace 与节点详情弹窗共用同一个组件。 -->
+      <!-- 知识库页：两个子页签（资料文件 / 视频导入）共用这一页 —— 视频导入不再是
+           一级入口，作为子页签嵌进来（见 KbView.vue）。
+           资料文件：左栏文件树（KbPanel）+ 右侧常驻阅读/编辑区（DocWorkspace）；
+           视频导入：原独立导入页（课程库 + 导入台）原样嵌入。 -->
       <KbView
         v-if="viewMode === 'kb'"
+        v-model:tab="kbTab"
         :key="`${viewEpoch}-${libraryStore.libraryEpoch}`"
         @show-in-graph="handleShowInGraph"
         @open-lecture="(e) => openLecture(e.docId, e.title)"
       />
 
-      <!-- 视频课程导入（链接 → 讲义 → 知识库；依赖探测在组件 setup 里，故挂 viewEpoch） -->
-      <LectureImportView
-        v-if="viewMode === 'lecture'"
-        :key="`${viewEpoch}-${libraryStore.libraryEpoch}`"
-        @go-kb="handleGoKb"
-        @open-lecture="(e) => openLecture(e.docId, e.title)"
-      />
-
-      <!-- 视频课时页：从导入页「看讲义」或节点详情「视频出处」下钻进来。
+      <!-- 视频课时页：从知识库「视频导入」/「资料文件」或节点详情「视频出处」下钻进来。
            key 里带 docId —— 换一集必须整体重挂（标题/时间轴/选中项都换），
            再带上 viewEpoch 才能享受开发态后端重载后的自动刷新。 -->
       <LectureDetailView
@@ -846,7 +843,7 @@ const slideTransition = {
         :doc-id="lectureDocId"
         :title="lectureTitle"
         :at="lectureAt"
-        @back="viewMode = 'lecture'"
+        @back="backFromLecture"
       />
 
       <!-- 出题页（可从节点详情侧边栏「试题」跳入并聚焦某题；无跳转时行为与原来一致） -->

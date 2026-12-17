@@ -3,9 +3,12 @@
  * ActivityBar.vue — 最左侧活动栏（VSCode / ima 风格，沉浸式无顶部栏）
  *
  * 职责：
- *   1. 页面入口图标导航（对话 / 图谱 / 出题）
+ *   1. 页面入口图标导航（对话 / 知识图谱 / 知识库 / 广场 / 消息 / 出题）
  *      ⚠️ 资源采集已改为后端 AI 工具（`search_resources` / `collect_resources`），
  *         前端入口整体下线：本导航项已移除，CollectorView.vue 保留但不再挂载。
+ *      ⚠️ 「视频导入」不再是一级入口（2026-12-17）：已并入知识库页，作为「资料文件 /
+ *         视频导入」两个子页签之一（见 KbView.vue）。视频导入本质是往知识库加资料，
+ *         单列一个图标只是多一个一级入口，不合心智模型。
  *      知识库有两个入口、同一个组件（KbPanel）：独立页（KbView）+ 图谱页右侧可收起的侧栏
  *      （HomeView 的 .graph-kb）。功能重复是有意的，取舍见 KbView.vue 顶部说明。
  *   2. 品牌 logo
@@ -41,7 +44,6 @@ const items = [
   { id: 'kb', title: '知识库', icon: 'database' },
   { id: 'plaza', title: '广场', icon: 'compass' },
   { id: 'im', title: '消息', icon: 'messagesSquare' },
-  { id: 'lecture', title: '视频导入', icon: 'film' },
   { id: 'quiz', title: '出题', icon: 'quiz' },
 ]
 
