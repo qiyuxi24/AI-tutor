@@ -2,12 +2,14 @@
 /**
  * KbView.vue — 知识库（活动栏「知识库」入口）
  *
- * 两个子页签共用这一页（合并初衷：视频导入本质是「往知识库里加资料」，单列一个
- * 一级入口只是多一个图标，不合心智模型）：
- *   - 「资料文件」：左窄栏文件树 + 右侧大阅读/编辑区，与图谱页右侧那个窄栏 KbPanel
- *     共用同一份目录树组件，但职责不同 —— 那侧是「边看图边挑资料」（单击选中、双击
- *     弹只读预览），这里是「集中阅读与修改资料」（单击即送正文到右侧常驻工作区）。
- *   - 「视频导入」：原独立一级页 LectureImportView，原样嵌入（课程库 + 导入台）。
+ * 一页两态（合并初衷：视频导入本质是「往知识库里加资料」，单列一个一级入口只是多一个
+ * 图标，不合心智模型）：
+ *   - 资料文件：左窄栏文件树（KbPanel，page-mode）+ 右侧常驻阅读/编辑区（DocWorkspace）。
+ *   - 视频导入：从文件树顶部「添加资料 → 视频课程导入」进入，整块换成导入台
+ *     （原独立一级页 LectureImportView，原样嵌入），顶部给一条「返回资料文件」。
+ *
+ * 「资料文件 / 视频导入」这一态由父级 `v-model:tab` 驱动（HomeView 持有 `kbTab`）——
+ * 这样课时页「返回」能落回你进来时的那个态（见 HomeView.backFromLecture）。
  *
  * 右侧工作区是**数据源无关**的 `DocWorkspace`（与节点详情共用同一个组件）：本页只
  * 提供三个适配器函数（读正文 / 存正文 / 取原件），渲染与编辑交互全在组件里。
@@ -25,7 +27,7 @@ import { getKbNodeRaw, getKbNodeText, saveKbNodeText } from '../api/kb.js'
 import { useLibraryStore } from '../stores/libraryStore.js'
 
 const props = defineProps({
-  /** 当前子页签：'files' 资料文件 / 'import' 视频导入（v-model:tab） */
+  /** 当前态：'files' 资料文件 / 'import' 视频导入（v-model:tab） */
   tab: { type: String, default: 'files' },
 })
 
@@ -89,32 +91,6 @@ const isLecture = computed(() => openedDoc.value?.lecture === true)
 
 <template>
   <div class="kbv">
-    <!-- 顶部子页签：资料文件 / 视频导入（同一知识库页的两种用法） -->
-    <div class="kbv-tabs" role="tablist">
-      <button
-        type="button"
-        class="kbv-tab"
-        role="tab"
-        :class="{ active: tab === 'files' }"
-        :aria-selected="tab === 'files'"
-        @click="emit('update:tab', 'files')"
-      >
-        <AppIcon name="database" :size="14" />
-        <span>资料文件</span>
-      </button>
-      <button
-        type="button"
-        class="kbv-tab"
-        role="tab"
-        :class="{ active: tab === 'import' }"
-        :aria-selected="tab === 'import'"
-        @click="emit('update:tab', 'import')"
-      >
-        <AppIcon name="film" :size="14" />
-        <span>视频导入</span>
-      </button>
-    </div>
-
     <div class="kbv-body">
       <template v-if="tab === 'files'">
         <SidePanel
@@ -132,6 +108,7 @@ const isLecture = computed(() => openedDoc.value?.lecture === true)
             @show-in-graph="emit('show-in-graph', $event)"
             @open-file="handleOpenFile"
             @moved="handleMovedDocs"
+            @open-import="emit('update:tab', 'import')"
           />
         </SidePanel>
 
@@ -149,19 +126,26 @@ const isLecture = computed(() => openedDoc.value?.lecture === true)
         />
       </template>
 
-      <!-- 视频导入：原一级页原样嵌入；它的「去知识库」= 切回资料文件页签 -->
-      <LectureImportView
-        v-else
-        class="kbv-import"
-        @go-kb="emit('update:tab', 'files')"
-        @open-lecture="(e) => emit('open-lecture', e)"
-      />
+      <!-- 视频导入：从「添加资料 → 视频课程导入」进来，整块换成导入台；顶部一条返回 -->
+      <div v-else class="kbv-import-wrap">
+        <div class="kbv-import-bar">
+          <button type="button" class="kbv-back" @click="emit('update:tab', 'files')">
+            <AppIcon name="chevronLeft" :size="14" />
+            返回资料文件
+          </button>
+        </div>
+        <LectureImportView
+          class="kbv-import"
+          @go-kb="emit('update:tab', 'files')"
+          @open-lecture="(e) => emit('open-lecture', e)"
+        />
+      </div>
     </div>
   </div>
 </template>
 
 <style scoped>
-/* 纵向：顶部页签 + 两栏正文（左栏由 SidePanel 自己的宽度控制，右栏吃剩余宽度）。 */
+/* 两栏：左栏由 SidePanel 自己的宽度控制，右栏吃剩余宽度。 */
 .kbv {
   height: 100%;
   display: flex;
@@ -169,37 +153,6 @@ const isLecture = computed(() => openedDoc.value?.lecture === true)
   background: var(--color-bg-page);
   overflow: hidden;
 }
-
-/* ── 顶部子页签：与图谱页学科/学习路径 tab 同一套读法 ── */
-.kbv-tabs {
-  flex-shrink: 0;
-  display: flex;
-  gap: 4px;
-  padding: 6px 10px;
-  border-bottom: 1px solid var(--color-border);
-}
-.kbv-tab {
-  display: flex;
-  align-items: center;
-  gap: 5px;
-  padding: 6px 12px;
-  border: none;
-  border-radius: var(--radius-md);
-  background: transparent;
-  color: var(--color-text-secondary);
-  font-family: inherit;
-  font-size: var(--font-size-xs);
-  cursor: pointer;
-  transition: background 0.15s, color 0.15s;
-}
-.kbv-tab:hover { background: var(--color-bg-hover); color: var(--color-text-primary); }
-.kbv-tab.active {
-  background: var(--color-accent-light);
-  color: var(--color-accent);
-  font-weight: 600;
-}
-.kbv-tab svg { flex-shrink: 0; opacity: 0.65; }
-.kbv-tab.active svg { opacity: 1; }
 
 .kbv-body {
   flex: 1;
@@ -214,9 +167,40 @@ const isLecture = computed(() => openedDoc.value?.lecture === true)
   border-radius: 0;
 }
 
-/* 视频导入是自带左右两栏的整页组件，让它吃满正文区 */
+/* ── 视频导入态：一条返回栏 + 吃满剩余高度的导入台 ── */
+.kbv-import-wrap {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+.kbv-import-bar {
+  flex-shrink: 0;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--color-border);
+}
+.kbv-back {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 4px 10px 4px 6px;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+  background: transparent;
+  color: var(--color-text-secondary);
+  font-family: inherit;
+  font-size: var(--font-size-xs);
+  cursor: pointer;
+  transition: background 0.15s, color 0.15s;
+}
+.kbv-back:hover {
+  background: var(--color-bg-hover);
+  color: var(--color-text-primary);
+}
 .kbv-import {
   flex: 1;
   min-width: 0;
+  min-height: 0;
 }
 </style>

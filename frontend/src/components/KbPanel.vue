@@ -13,17 +13,49 @@
       <template v-else>
         <div class="kb-title">知识库</div>
         <div v-if="canWrite" class="kb-actions">
-          <el-tooltip content="新建文件夹" placement="top">
-            <button class="kb-icon-btn" @click="openCreateFolder">
-              <AppIcon name="folder" :size="16" />
+          <!-- 独立页（pageMode）：把「上传 / 新建文件夹 / 视频导入」收进一个「添加资料」
+               下拉，主按钮显眼、子项归拢到一处；图谱侧栏（非 pageMode）仍用两个小图标。 -->
+          <div v-if="pageMode" class="kb-add-wrap" v-click-outside="closeAddMenu">
+            <button
+              type="button"
+              class="kb-add-btn"
+              :class="{ open: addMenuOpen }"
+              :aria-expanded="addMenuOpen"
+              aria-haspopup="menu"
+              @click="addMenuOpen = !addMenuOpen"
+            >
+              <AppIcon name="plus" :size="15" />
+              <span>添加资料</span>
+              <AppIcon name="chevronDown" :size="12" />
             </button>
-          </el-tooltip>
-          <el-tooltip content="上传文件" placement="top">
-            <label class="kb-icon-btn" :class="{ 'is-busy': uploading }">
-              <AppIcon name="paperclip" :size="16" />
-              <input ref="fileInputRef" type="file" hidden multiple :accept="acceptTypes" @change="handleUpload">
-            </label>
-          </el-tooltip>
+            <Transition name="kb-add-fade">
+              <div v-if="addMenuOpen" class="kb-add-menu" role="menu">
+                <button type="button" class="kb-add-item" role="menuitem" @click="chooseUpload">
+                  <AppIcon name="paperclip" :size="14" /><span>上传文件</span>
+                </button>
+                <button type="button" class="kb-add-item" role="menuitem" @click="chooseFolder">
+                  <AppIcon name="folder" :size="14" /><span>新建文件夹</span>
+                </button>
+                <button type="button" class="kb-add-item" role="menuitem" @click="chooseImport">
+                  <AppIcon name="film" :size="14" /><span>视频课程导入</span>
+                </button>
+              </div>
+            </Transition>
+            <input ref="fileInputRef" type="file" hidden multiple :accept="acceptTypes" @change="handleUpload">
+          </div>
+          <template v-else>
+            <el-tooltip content="新建文件夹" placement="top">
+              <button class="kb-icon-btn" @click="openCreateFolder">
+                <AppIcon name="folder" :size="16" />
+              </button>
+            </el-tooltip>
+            <el-tooltip content="上传文件" placement="top">
+              <label class="kb-icon-btn" :class="{ 'is-busy': uploading }">
+                <AppIcon name="paperclip" :size="16" />
+                <input ref="fileInputRef" type="file" hidden multiple :accept="acceptTypes" @change="handleUpload">
+              </label>
+            </el-tooltip>
+          </template>
         </div>
       </template>
     </div>
@@ -301,7 +333,7 @@ const canMoveLibrary = computed(
 )
 
 /* 「在图谱中显示」要切图谱视图并驱动画布高亮 —— 那是 HomeView 的职责，本组件只发意图 */
-const emit = defineEmits(['show-in-graph', 'open-file', 'moved'])
+const emit = defineEmits(['show-in-graph', 'open-file', 'moved', 'open-import'])
 
 /**
  * pageMode：知识库独立页的左栏形态。
@@ -332,6 +364,13 @@ const submitting = ref(false)
 // 上传状态：uploading 驱动进度行与入口置灰，uploadStatus 显示「正在上传 i/N：文件名」
 const uploading = ref(false)
 const uploadStatus = ref('')
+
+// 独立页「添加资料」下拉（上传 / 新建文件夹 / 视频课程导入）
+const addMenuOpen = ref(false)
+function closeAddMenu() { addMenuOpen.value = false }
+function chooseUpload() { closeAddMenu(); fileInputRef.value?.click() }
+function chooseFolder() { closeAddMenu(); openCreateFolder() }
+function chooseImport() { closeAddMenu(); emit('open-import') }
 
 // 条目菜单：由常驻三点按钮触发；targetData = 该目录节点
 const {
@@ -696,6 +735,71 @@ onUnmounted(() => window.removeEventListener('keydown', handleKeydown))
   display: flex;
   gap: 4px;
 }
+
+/* ── 「添加资料」下拉（独立页） ── */
+.kb-add-wrap {
+  position: relative;
+}
+.kb-add-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 28px;
+  padding: 0 10px;
+  border: 1px solid var(--color-primary-light, var(--color-border));
+  border-radius: var(--radius-md);
+  background: var(--color-primary-soft, var(--color-bg-card));
+  color: var(--color-primary);
+  font-family: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.15s, border-color 0.15s;
+}
+.kb-add-btn:hover,
+.kb-add-btn.open {
+  background: var(--color-primary-soft);
+  border-color: var(--color-primary);
+}
+.kb-add-menu {
+  position: absolute;
+  top: calc(100% + 5px);
+  right: 0;
+  min-width: 168px;
+  padding: 5px;
+  background: var(--color-bg-card);
+  border: 1px solid var(--color-border-default);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-popup);
+  z-index: 60;
+}
+.kb-add-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 7px 9px;
+  border: none;
+  border-radius: var(--radius-md);
+  background: transparent;
+  color: var(--color-text-primary);
+  font-family: inherit;
+  font-size: 13px;
+  text-align: left;
+  cursor: pointer;
+  transition: background 0.12s, color 0.12s;
+}
+.kb-add-item:hover {
+  background: var(--color-bg-hover);
+  color: var(--color-primary);
+}
+.kb-add-item svg { flex-shrink: 0; color: var(--color-text-secondary); }
+.kb-add-item:hover svg { color: var(--color-primary); }
+.kb-add-fade-enter-active,
+.kb-add-fade-leave-active { transition: opacity 0.12s ease, transform 0.12s ease; }
+.kb-add-fade-enter-from,
+.kb-add-fade-leave-to { opacity: 0; transform: translateY(-4px); }
 
 .kb-icon-btn {
   display: inline-flex;
